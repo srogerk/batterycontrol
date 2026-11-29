@@ -59,7 +59,7 @@ print("\n=== 3. now-objektet: ratt falt och enheter ===")
 now = view_module.build_now_object(
     when=datetime.datetime.fromisoformat("2026-11-29T21:30:00+01:00"),
     battery_kw=-1.991, grid_import_kw=4.555, load_kw=2.432, pv_kw=0.0,
-    soc_pct=21.0, price_in=2.094, price_out=1.249)
+    soc_pct=21.0, price_in=2.094, price_out=1.249, ev_kw=5.36)
 chk(tuple(now) == view_module.FIELDS, f"faltordningen ar kontraktet (fick {tuple(now)})")
 chk(now["battery_kw"] == -1.99, f"battery_kw avrundat 2 dec (fick {now['battery_kw']})")
 chk(now["price_in"] == 2.094, "price_in 3 dec")
@@ -71,6 +71,12 @@ print("\n=== 4. plan-objektet har IDENTISK struktur med now ===")
 p = view_module.plan_quarter_to_object(mk(0))
 chk(tuple(p) == tuple(now), "samma falt, samma ordning -> samma axel i grafen")
 chk(p["grid_import_kw"] == 0.0 and p["load_kw"] == 2.44, "grid/load fran planposten")
+chk(p["ev_kw"] == 0.0 and now["ev_kw"] == 5.36,
+    "ev_kw: planens ev_grid_kw vs uppmatt EV-effekt")
+# Samma betydelse i bada: load_kw ar hushall UTAN bil. Grafens load_kw+ev_kw
+# ger darmed samma sak i plan och nu.
+chk(now["load_kw"] == 2.43 and now["ev_kw"] == 5.36,
+    "now: load_kw ar hushall utan bil, ev_kw bar bilen")
 
 print("\n=== 5. battery_kw harleds ur SOC-deltat, inte ur charge/discharge ===")
 q = mk(0)

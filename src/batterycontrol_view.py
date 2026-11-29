@@ -22,6 +22,22 @@ sa att den uppmatta och den planerade kurvan kan ligga i samma serie utan
 teckenbyte. (Se MEMORY: natteffektens tecken ar omvant mot vad man tror -
 darfor ar `grid_import_kw` alltid positivt raknat som -(a+b+c).)
 
+VARFOR ev_kw FINNS
+------------------
+`load_kw` ar huslasten UTAN bilen i planen men MED bilen i den uppmatta
+sensorn: `sensor.solis_s6_eh1p_household_load_power` marter hela anlaggningen,
+medan planens `load_kw` ar hushallets prognos och EV:n ligger i `ev_grid_kw`.
+Utan ett eget ev_kw-falt skulle grafen visa ett falskt hopp pa 5-7 kW precis
+vid "nu" varje gang bilen laddar - tva serier som ser ut att hoppa for att
+huset plotsligt bytte last. Med ev_kw i bada objekten kan grafen rita
+`load_kw + ev_kw` och da ar kurvorna jamforbara hela vagen.
+
+    plan: load_kw = hushall,      ev_kw = planens ev_grid_kw
+    now:  load_kw = hushall + EV, ev_kw = uppmatt EV-effekt
+
+Sa laser grafen `load_kw` rakt av och far samma sak i bada fallen; ev_kw finns
+for den som vill se bilen separat.
+
 VARFOR battery_kw HARLEDS UR SOC-DELTAT I PLANEN
 -------------------------------------------------
 Planen har `grid_charge_kw` (enbart NATladdning) och `discharge_kw`. Att rakna
@@ -48,6 +64,7 @@ FIELDS = (
     "battery_kw",
     "grid_import_kw",
     "load_kw",
+    "ev_kw",
     "pv_kw",
     "soc_pct",
     "price_in",
@@ -67,7 +84,7 @@ def _round(value, digits=2):
 
 
 def build_now_object(*, when, battery_kw, grid_import_kw, load_kw, pv_kw,
-                     soc_pct, price_in, price_out):
+                     soc_pct, price_in, price_out, ev_kw=None):
     """Ett uppmatt kvartsobjekt.
 
     Alla varden kommer fran HA:s egna sensorer i `run_loop`, dar de redan
@@ -79,6 +96,7 @@ def build_now_object(*, when, battery_kw, grid_import_kw, load_kw, pv_kw,
         "battery_kw": _round(battery_kw),
         "grid_import_kw": _round(grid_import_kw),
         "load_kw": _round(load_kw),
+        "ev_kw": _round(ev_kw),
         "pv_kw": _round(pv_kw),
         "soc_pct": _round(soc_pct, 1),
         "price_in": _round(price_in, 3),
@@ -107,6 +125,7 @@ def plan_quarter_to_object(q, eta_chg=0.95, eta_dis=0.95):
         "battery_kw": _round(battery_kw),
         "grid_import_kw": _round(q.get("grid_import_kw")),
         "load_kw": _round(q.get("load_kw")),
+        "ev_kw": _round(q.get("ev_grid_kw")),
         "pv_kw": _round(q.get("pv_kw")),
         "soc_pct": _round(q.get("soc_pct"), 1),
         "price_in": _round(q.get("price_in"), 3),

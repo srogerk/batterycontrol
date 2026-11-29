@@ -66,6 +66,13 @@ def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
     pv_w = _float_state(client, "sensor.solis_s6_eh1p_total_pv_power")
     soc_pct = _float_state(client, "sensor.solis_s6_eh1p_battery_soc")
 
+    # Bilens effekt. `household_load_power` mäter HELA anläggningen, bilen
+    # inräknad, medan planens `load_kw` är hushållets prognos med EV:n
+    # liggande i ett eget fält. Utan denna avläsning skulle grafen visa ett
+    # falskt hopp på 5–7 kW vid "nu" varje gång bilen laddar.
+    # Saknas sensorn (boxen avstängd) är effekten noll, inte okänd.
+    ev_w = _float_state(client, "sensor.hv39_2009013389m_1_power", 0.0)
+
     phases = [_float_state(client, f"sensor.solis_s6_eh1p_meter_active_power_{p}")
               for p in ("a", "b", "c")]
     grid_import_kw = None
@@ -81,7 +88,9 @@ def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
         when=view_module.quarter_start(now_local),
         battery_kw=(battery_w / 1000.0) if battery_w is not None else None,
         grid_import_kw=grid_import_kw,
-        load_kw=(load_w / 1000.0) if load_w is not None else None,
+        # Hushåll UTAN bil, så att fältet betyder samma sak som i planen.
+        load_kw=((load_w - (ev_w or 0.0)) / 1000.0) if load_w is not None else None,
+        ev_kw=(ev_w / 1000.0) if ev_w is not None else None,
         pv_kw=(pv_w / 1000.0) if pv_w is not None else None,
         soc_pct=soc_pct,
         price_in=price_in,
@@ -95,7 +104,8 @@ def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
                 "friendly_name": "Batteristyrning Nu",
                 "units": {
                     "battery_kw": "kW (+ urladdning, - laddning)",
-                    "grid_import_kw": "kW", "load_kw": "kW", "pv_kw": "kW",
+                    "grid_import_kw": "kW", "load_kw": "kW (utan bil)",
+                    "ev_kw": "kW", "pv_kw": "kW",
                     "soc_pct": "%", "price_in": "SEK/kWh",
                     "price_out": "SEK/kWh",
                 },
@@ -104,7 +114,7 @@ def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
         )
         logger(f"[NU] state={state} battery={obj['battery_kw']} kW "
                f"nat={obj['grid_import_kw']} kW last={obj['load_kw']} kW "
-               f"pv={obj['pv_kw']} kW soc={obj['soc_pct']} %")
+               f"ev={obj['ev_kw']} kW pv={obj['pv_kw']} kW soc={obj['soc_pct']} %")
     except Exception as exc:
         # Sensorn ar en bekvamlighet for vyn - den far aldrig stoppa styrningen.
         logger(f"Varning: kunde inte publicera batterycontrol_now: {exc}")
