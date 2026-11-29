@@ -42,6 +42,30 @@ ALL_MODES = (
     MODE_IDLE_GRID,
 )
 
+# --- Arbetslägen (Rogers spec 8.1/8.2, 2026-11-27) ---------------------------
+#
+# Spec 8.1/8.2 namnger lägena efter VAD systemet GÖR, inte efter vilket internt
+# styrläge som råkar användas. Det finns fem, ett per faktiskt beteende:
+#
+#   charge       a) nätladdning via TOU slot 5
+#   self-use     b) urladdning på batterieffekt (huset försörjs av batteriet)
+#   peakshaving  c) urladdning på nätteffekt (toppen kapas)
+#   idle         d) batteriet av, ingen tariff
+#   idle-ps      e) batteriet av, men nätet hålls under 14 kW-taket
+#
+# Roger 2026-11-27, uttryckligen: "a) charge -> charge" och
+# "e) idle_grid -> idle-ps". `idle_grid` heter alltså `idle-ps` utåt — "-ps"
+# för peak shaving. Det interna namnet behålls oförändrat; bara etiketten byts.
+WORK_MODE = {
+    MODE_CHARGE: "charge",
+    MODE_DISCHARGE_BATTERY: "self-use",
+    MODE_DISCHARGE_GRID: "peakshaving",
+    MODE_IDLE: "idle",
+    MODE_IDLE_GRID: "idle-ps",
+}
+
+WORK_MODES = tuple(WORK_MODE[m] for m in ALL_MODES)
+
 # --- Entitetsyta (verifierad 2026-11-23 01:41) -------------------------------
 
 ENTITY = {
@@ -251,6 +275,30 @@ def choose_mode(
     if discharge_kw is not None and discharge_kw > EPS_KW:
         return MODE_DISCHARGE_GRID if is_tariff_window else MODE_DISCHARGE_BATTERY
     return MODE_IDLE_GRID if is_tariff_window else MODE_IDLE
+
+
+def work_mode(
+    *,
+    charge_kw: float,
+    discharge_kw: float,
+    is_tariff_window: bool,
+) -> str:
+    """Arbetslaget enligt Rogers spec 8.1/8.2 - det som publiceras i HA.
+
+    Tunn omslutning kring choose_mode(): valet av lage ar IDENTISKT, bara
+    etiketten skiljer. Att halla dem i samma funktion hade varit frestande,
+    men run_loop styr pa `control_mode` (de interna namnen) medan sensorerna
+    visar arbetslaget. Tva namnrymder, en sanning - darfor den har bryggan
+    i stallet for att döpa om de interna konstanterna, vilket hade rort
+    build_actions() och alla tester.
+    """
+    return WORK_MODE[
+        choose_mode(
+            charge_kw=charge_kw,
+            discharge_kw=discharge_kw,
+            is_tariff_window=is_tariff_window,
+        )
+    ]
 
 
 # --- Aktionsbygge (ren funktion, ingen I/O) ---------------------------------

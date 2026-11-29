@@ -34,6 +34,8 @@ from src.optimizer import (HAPriceAndStateClient, build_price_vector,
 from src import ev_block
 import src.peak_tracker as peak_tracker
 from src import rescue_hour as rescue_hour_mod
+from src import batterycontrol_view as view_module
+from src import battery_control as bc
 
 # Konstanter enligt spec
 NOMINAL_CAPACITY_KWH = 25.0
@@ -584,105 +586,65 @@ def optimize_v2(soc_now_kwh: float,
     return plan, "optimal", res.fun, day_eft_prognos
 
 
-def build_quarter_plan_attributes(plan, *, peak_info=None, soc_now_pct=None,
-                                  t_threshold=None, extra=None):
-    """Bygger attributen för sensor.batterycontrol_quarter_plan.
+def build_plan_payload(plan, *, soc_now_pct=None, extra=None):
+    """Bygger state + attribut for sensor.batterycontrol_plan (spec 8.2).
 
-    Formatet är KOLUMNVIS: en array per storhet i stället för en dict per kvart.
-    Skälet är storlek. HA sparar inte attribut över 16 384 byte i databasen
-    (recorder), och postvisa kvartsposter med fulla fältnamn spränger den
-    gränsen redan vid 24 timmar. Mätt 2026-11-26 på verklig plan:
+        state      = arbetslaget for nuvarande kvart (work-mode)
+        attributes = {"plan": [<kvartsobjekt>...], ...}
 
-        postvis, fulla namn, 96 kvartar, 6 fält  = 16 924 B   OVER
-        kolumnvis, 192 kvartar, 11 fält          = 10 774 B   OK
+    Ersatter den tidigare kvartsplanen (kolumnformat). Skillnaden ar att
+    posterna nu ar FULLA planobjekt med ett fast faltkontrakt, identiskt med
+    sensor.batterycontrol_now - sa att grafen kan lagga dem pa samma axel.
 
-    Kolumnvis rymmer alltså hela 48-timmarhorisonten med 34 % marginal.
+    Detta objekt ar MEDVETET for stort for recordern (192 kvartar ~29 kB mot
+    gransen 16 384 B). Planen ska inte sparas i historiken; den ar en prognos
+    som blir inaktuell var 15:e minut. Darfor star sensor.batterycontrol_plan
+    i `recorder: exclude:` i configuration.yaml. `now`-sensorn, som ar liten
+    och bar det som faktiskt hant, sparas och blir historiken.
 
-    Tidsstämplar: `start` ligger på toppnivå och `time[]` bär bara HH:MM.
-    Kvartarna är alltid strikt 15 minuter isär (verifierat: ett enda steg på
-    900 s över hela planen), så konsumenten räknar ut resten:
-
-        t[i] = start + i * 15 minuter
-
-    Att skriva ut full ISO per kvart kostade 920 B i onödan.
-
-    Fälten är valda så att båda diagrammen i dashboarden kan återskapas i HA:
-        graf 1 (vänsterledet):  house[] och house[]-pv[]  -> brutto och netto
-        graf 2 (högerledet):    grid_in[] och batt_charge[]/batt_discharge[]
-
-    Returnerar (state, attributes). `state` är aktuellt inköpspris i SEK/kWh —
-    samma sorts värde som spotpris-sensorn visar — och faller tillbaka på 0.0
-    om planen är tom.
+    Returnerar (state, attributes).
     """
     if not plan:
-        return 0.0, {
-            "friendly_name": "Batteristyrning Kvartsplan",
-            "unit_of_measurement": "SEK/kWh",
-            "plan": {},
-        }
+        return "idle", {"plan": []}
 
-    cols = {
-        "time": [],
-        "price_in": [],
-        "price_out": [],
-        "house": [],
-        "pv": [],
-        "grid_in": [],
-        "batt_charge": [],
-        "batt_discharge": [],
-        "grid_out": [],
-        "soc": [],
-        "threshold": [],
-    }
-    for p in plan:
-        cols["time"].append(p["time"][11:16])
-        cols["price_in"].append(round(float(p["price_in"]), 3))
-        cols["price_out"].append(round(float(p["price_out"]), 3))
-        cols["house"].append(round(float(p["load_kw"]), 2))
-        cols["pv"].append(round(float(p["pv_kw"]), 2))
-        cols["grid_in"].append(round(float(p["grid_import_kw"]), 2))
-        # charge_kw är enbart NÄTLADDNING (se plan_compat i main()). PV-laddning
-        # av batteriet publiceras inte alls i planen — känd lucka, parkerad
-        # 2026-11-26. Fältet heter därför batt_charge och inte charge.
-        cols["batt_charge"].append(round(float(p["grid_charge_kw"]), 2))
-        cols["batt_discharge"].append(round(float(p["discharge_kw"]), 2))
-        cols["grid_out"].append(round(float(p["grid_export_kw"]), 2))
-        cols["soc"].append(round(float(p["soc_pct"]), 1))
-        thr = p.get("tariff_threshold_kw")
-        cols["threshold"].append(round(float(thr), 2) if thr is not None else None)
+    objects = view_module.build_plan_objects(
+        plan, eta_chg=ETA_CHG, eta_dis=ETA_DIS)
+
+    q0 = plan[0]
+    # Arbetslaget for nuvarande kvart. Tariffonstret avgor bara HUR
+    # urladdning/inaktivitet utforas, aldrig OM batteriet laddar (se
+    # battery_control.choose_mode).
+    now_local = datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Stockholm"))
+    is_tariff_window = is_effekttariff_day(now_local) and 7 <= now_local.hour < 20
+    state = bc.work_mode(
+        charge_kw=q0.get("grid_charge_kw", 0.0),
+        discharge_kw=q0.get("discharge_kw", 0.0),
+        is_tariff_window=is_tariff_window,
+    )
 
     attrs = {
-        "friendly_name": "Batteristyrning Kvartsplan",
-        "unit_of_measurement": "SEK/kWh",
-        # Toppnivå-fält: allt som inte är en serie över tid. Roger 2026-11-26:
-        # "det kan komma andra attribut på toppnivå, tex ingående SOC, P1,P2,P3
-        # och vad som krävs för att återskapa diagrammen i HA."
-        "start": plan[0]["time"],
-        "quarters": len(cols["time"]),
+        "friendly_name": "Batteristyrning Plan",
+        "unit_of_measurement": None,
+        # Toppniva: metadata som inte ar en serie over tid.
+        "start": objects[0]["time"],
+        "quarters": len(objects),
         "step_minutes": 15,
-        "generated": datetime.datetime.now(
-            zoneinfo.ZoneInfo("Europe/Stockholm")).isoformat(timespec="seconds"),
+        "generated": now_local.isoformat(timespec="seconds"),
         "soc_now": round(float(soc_now_pct), 1) if soc_now_pct is not None else None,
-        "p_threshold": round(float(t_threshold), 2) if t_threshold is not None else None,
         "soc_kwh_nominal": NOMINAL_CAPACITY_KWH,
-        # Enheter för serierna, så att en HA-konsument slipper gissa.
+        # Enheter for falten, sa att en HA-konsument slipper gissa.
         "units": {
-            "price_in": "SEK/kWh", "price_out": "SEK/kWh",
-            "house": "kW", "pv": "kW", "grid_in": "kW",
-            "batt_charge": "kW", "batt_discharge": "kW", "grid_out": "kW",
-            "soc": "%", "threshold": "kW",
+            "battery_kw": "kW (+ urladdning, - laddning)",
+            "grid_import_kw": "kW", "load_kw": "kW", "pv_kw": "kW",
+            "soc_pct": "%", "price_in": "SEK/kWh", "price_out": "SEK/kWh",
         },
+        "plan": objects,
     }
-    if peak_info:
-        attrs["p1_kw"] = round(float(peak_info.get("p1", 0.0)), 2)
-        attrs["p2_kw"] = round(float(peak_info.get("p2", 0.0)), 2)
-        attrs["p3_kw"] = round(float(peak_info.get("p3", 0.0)), 2)
-        attrs["p_max_today_kw"] = round(float(peak_info.get("p_max_today", 0.0)), 2)
+    # `unit_of_measurement: None` far inte serialiseras som strängen "None".
+    attrs.pop("unit_of_measurement")
     if extra:
         attrs.update(extra)
-    attrs["plan"] = cols
-
-    return round(float(cols["price_in"][0]), 3), attrs
+    return state, attrs
 
 
 def main():
@@ -840,6 +802,12 @@ def main():
             # balansformeln Phus - Ppv = Pnat + Pbatt loser ut.
             "next_grid_import_kw": q0.get("grid_import_kw", 0.0),
             "target_soc_percent": q0["soc_pct"],
+            # Priset for innevarande kvart. run_loop publicerar det i
+            # batterycontrol_now, sa att det uppmatta objektet bär samma
+            # priser som planens - annars skulle grafen visa olika skalor
+            # for samma kvart.
+            "next_price_in": q0.get("price_in"),
+            "next_price_out": q0.get("price_out"),
             "solve_time_seconds": round(elapsed, 3),
             "optimal_p_dag": optimal_p_dag,
             "ev_charge_order_active": ev_order_active,
@@ -850,25 +818,41 @@ def main():
         }
     )
 
-    # Kvartsplan — den läsbara tabellen, kolumnvis (se build_quarter_plan_attributes).
-    # Egen sensor därför att plan_48h redan ligger på ~23 kB, vilket är över
-    # recorder-gränsen: den syns live men sparas aldrig i historiken. Den här
-    # sensorn håller sig under 16 kB och blir därmed läsbar bakåt i tiden.
+    # Plan-sensorn (Rogers spec 8.2). Ersätter den gamla kvartsplanen.
+    #
+    # state = arbetslaget för nuvarande kvart, attributes = {"plan": [...]}.
+    # Posterna är fulla planobjekt med samma fältkontrakt som
+    # sensor.batterycontrol_now, så grafen kan lägga dem på samma axel.
+    #
+    # Sensorn är medvetet för stor för recordern (~29 kB för 192 kvartar mot
+    # gränsen 16 384 B). Det är meningen: planen är en prognos som blir
+    # inaktuell var 15:e minut och ska INTE sparas. Därför står den i
+    # `recorder: exclude:` i configuration.yaml. Historiken bärs av
+    # batterycontrol_now, som är liten och innehåller det som faktiskt hänt.
     try:
-        qp_state, qp_attrs = build_quarter_plan_attributes(
-            plan_compat,
-            peak_info={"p1": p1_peak, "p2": p2_peak, "p3": p3_hist,
-                       "p_max_today": p_max_today},
+        p_state, p_attrs = build_plan_payload(
+            plan,
             soc_now_pct=soc_pct,
-            t_threshold=q0.get("tariff_threshold_kw"),
+            extra={
+                "p1_kw": round(float(p1_peak), 2),
+                "p2_kw": round(float(p2_peak), 2),
+                "p3_kw": round(float(p3_hist), 2),
+                "p_max_today_kw": round(float(p_max_today), 2),
+                "p_threshold_kw": (round(float(q0["tariff_threshold_kw"]), 2)
+                                   if q0.get("tariff_threshold_kw") is not None
+                                   else None),
+            },
         )
-        client.post_state("sensor.batterycontrol_quarter_plan", qp_state, qp_attrs)
-        print(f"Kvartsplan publicerad: {len(plan_compat)} kvartar, "
-              f"state={qp_state} SEK/kWh")
+        client.post_state("sensor.batterycontrol_plan", p_state, p_attrs)
+        size = view_module.payload_size_bytes(p_attrs)
+        print(f"Plan publicerad: {len(p_attrs['plan'])} kvartar, "
+              f"state={p_state}, {size} B "
+              f"({'ÖVER' if size > 16384 else 'under'} recorder-gränsen 16384 B)")
     except Exception as exc:
-        # En trasig kvartsplan far aldrig stoppa styrningen - planen ovan ar
-        # redan publicerad och det ar den som run_loop styr pa.
-        print(f"Varning: kunde inte publicera kvartsplan: {exc}")
+        # En trasig plan-sensor får aldrig stoppa styrningen - planen till
+        # sensor.batterycontrol_plan_now är redan publicerad och det är den
+        # run_loop styr på.
+        print(f"Varning: kunde inte publicera plan-sensorn: {exc}")
 
     client.close()
     print("Plan publicerad till sensor.batterycontrol_plan_now i Home Assistant.")

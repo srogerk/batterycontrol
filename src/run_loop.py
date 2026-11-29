@@ -19,6 +19,7 @@ import src.optimizer_v2 as optimizer_module
 import src.generate_plot as plot_module
 import src.generate_web as web_module
 import src.battery_control as bc
+import src.batterycontrol_view as view_module
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batterycontrol.log")
 
@@ -31,6 +32,83 @@ def log(msg):
             f.write(line + "\n")
     except Exception:
         pass
+
+def _float_state(client, entity_id, default=None):
+    """Las en sensors tillstand som float. None om den saknas/ar olasbar."""
+    try:
+        st = client.get_state(entity_id)
+        if not st:
+            return default
+        return float(st.get("state"))
+    except (TypeError, ValueError):
+        return default
+
+
+def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
+                price_in=0.0, price_out=0.0, logger=log):
+    """Publicerar sensor.batterycontrol_now - det UPPMATTA kvartet (spec 8.1).
+
+        state      = arbetslaget denna kvart
+        attributes = {"now": <kvartsobjekt>}
+
+    Objektet har exakt samma faltkontrakt som posterna i
+    sensor.batterycontrol_plan, sa att de tva kurvorna kan ligga i samma graf.
+
+    Denna sensor ar den SOM SPARAS i historiken (den ar ~200 B). Plan-sensorn
+    ar for stor och star i `recorder: exclude:`.
+
+    Tecken: battery_kw foljer `battery_power_net` (+ urladdning, - laddning).
+    `grid_import_kw` raknas som -(a+b+c) eftersom faserna ar negativa vid
+    import (se MEMORY - tecknet ar omvant mot vad man tror).
+    """
+    battery_w = _float_state(client, "sensor.solis_s6_eh1p_battery_power_net")
+    load_w = _float_state(client, "sensor.solis_s6_eh1p_household_load_power")
+    pv_w = _float_state(client, "sensor.solis_s6_eh1p_total_pv_power")
+    soc_pct = _float_state(client, "sensor.solis_s6_eh1p_battery_soc")
+
+    phases = [_float_state(client, f"sensor.solis_s6_eh1p_meter_active_power_{p}")
+              for p in ("a", "b", "c")]
+    grid_import_kw = None
+    if all(v is not None for v in phases):
+        grid_import_kw = -(sum(phases)) / 1000.0
+
+    # Arbetslaget. Är styrningen AV visas "inactive" i stället för ett läge
+    # invertern inte befinner sig i — då ser man i grafen att det uppmätta
+    # inte följer planen, i stället för att två kurvor ser lika ut av misstag.
+    state = bc.WORK_MODE[control_mode] if is_active else "inactive"
+
+    obj = view_module.build_now_object(
+        when=view_module.quarter_start(now_local),
+        battery_kw=(battery_w / 1000.0) if battery_w is not None else None,
+        grid_import_kw=grid_import_kw,
+        load_kw=(load_w / 1000.0) if load_w is not None else None,
+        pv_kw=(pv_w / 1000.0) if pv_w is not None else None,
+        soc_pct=soc_pct,
+        price_in=price_in,
+        price_out=price_out,
+    )
+    try:
+        client.post_state(
+            "sensor.batterycontrol_now",
+            state,
+            {
+                "friendly_name": "Batteristyrning Nu",
+                "units": {
+                    "battery_kw": "kW (+ urladdning, - laddning)",
+                    "grid_import_kw": "kW", "load_kw": "kW", "pv_kw": "kW",
+                    "soc_pct": "%", "price_in": "SEK/kWh",
+                    "price_out": "SEK/kWh",
+                },
+                "now": obj,
+            },
+        )
+        logger(f"[NU] state={state} battery={obj['battery_kw']} kW "
+               f"nat={obj['grid_import_kw']} kW last={obj['load_kw']} kW "
+               f"pv={obj['pv_kw']} kW soc={obj['soc_pct']} %")
+    except Exception as exc:
+        # Sensorn ar en bekvamlighet for vyn - den far aldrig stoppa styrningen.
+        logger(f"Varning: kunde inte publicera batterycontrol_now: {exc}")
+
 
 def main():
     log("=== Startar kvartsoptimering (Optimizer v2) ===")
@@ -256,6 +334,19 @@ def main():
             # medan planen sade vila. Nu ar laget lasbart i plan-sensorns attribut.
             "grid_charge_allowed": want_grid_charge_permission,
         }
+    )
+
+    # Uppmatt kvart (spec 8.1). Publiceras EFTER styrningen, sa att det som
+    # visas ar det faktiska laget i stallet for det vi bad om. Hamtas ur HA:s
+    # egna sensorer - inga varden beraknas har utom tecken och enhetsbyte.
+    publish_now(
+        client,
+        control_mode=control_mode,
+        is_active=is_active,
+        is_dry_run=is_dry_run,
+        now_local=now_local,
+        price_in=plan_attrs.get("next_price_in", 0.0) or 0.0,
+        price_out=plan_attrs.get("next_price_out", 0.0) or 0.0,
     )
 
     client.close()
