@@ -66,12 +66,16 @@ def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
     pv_w = _float_state(client, "sensor.solis_s6_eh1p_total_pv_power")
     soc_pct = _float_state(client, "sensor.solis_s6_eh1p_battery_soc")
 
-    # Bilens effekt. `household_load_power` mäter HELA anläggningen, bilen
+    # Bilens effekt i kW. `household_load_power` mäter HELA anläggningen, bilen
     # inräknad, medan planens `load_kw` är hushållets prognos med EV:n
     # liggande i ett eget fält. Utan denna avläsning skulle grafen visa ett
     # falskt hopp på 5–7 kW vid "nu" varje gång bilen laddar.
+    #
+    # Samma sensor och samma normalisering som forecast.py gör när den räknar
+    # fram hushållslasten — två källor för samma sak driver isär förr eller
+    # senare, och då ljuger antingen prognosen eller grafen.
     # Saknas sensorn (boxen avstängd) är effekten noll, inte okänd.
-    ev_w = _float_state(client, "sensor.hv39_2009013389m_1_power", 0.0)
+    ev_kw = _float_state(client, "sensor.ev_power", 0.0)
 
     phases = [_float_state(client, f"sensor.solis_s6_eh1p_meter_active_power_{p}")
               for p in ("a", "b", "c")]
@@ -89,8 +93,8 @@ def publish_now(client, *, control_mode, is_active, is_dry_run, now_local,
         battery_kw=(battery_w / 1000.0) if battery_w is not None else None,
         grid_import_kw=grid_import_kw,
         # Hushåll UTAN bil, så att fältet betyder samma sak som i planen.
-        load_kw=((load_w - (ev_w or 0.0)) / 1000.0) if load_w is not None else None,
-        ev_kw=(ev_w / 1000.0) if ev_w is not None else None,
+        load_kw=((load_w / 1000.0) - (ev_kw or 0.0)) if load_w is not None else None,
+        ev_kw=ev_kw,
         pv_kw=(pv_w / 1000.0) if pv_w is not None else None,
         soc_pct=soc_pct,
         price_in=price_in,
