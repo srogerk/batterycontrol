@@ -56,15 +56,22 @@ PEAK_KEYS = ("p1", "p2", "p3")
 
 
 def read_peaks_from_ha(client):
-    """Läser P1/P2/P3 ur HA. Returnerar None per värde som saknas.
+    """Läser P1/P2/P3 ur HA. Returnerar None per värde som är olasbart.
 
     Används BARA vid engångsmigrering och för att upptäcka drift mot
     spegeln - HA är inte langre nagon kalla (se load_peaks).
 
-    Varden <= 0 behandlas som "ingen data": input_number har initial: 0.0,
-    sa 0.0 ar vad en ny eller aterstalld entitet visar - inte en matning.
-    Utan den kontrollen skulle en tom state-fil + en nyomstartad HA
-    migrera in 0.0 som om det vore manadens toppar.
+    VIKTIGT: 0.0 returneras som 0.0, inte som None. Det ar ett giltigt
+    varde - det ar precis vad manadens toppar ar hela december och januari,
+    anda tills forsta tariffdagen satt en topp. Att filtrera bort 0.0 har
+    gjorde att spegeljamforelsen i ensure_ha_mirror aldrig kunde se likhet
+    under de manaderna: den jamforde (None, None, None) mot (0.0, 0.0, 0.0),
+    ansag dem olika, och skrev om samma nollor varje kvart - 96 ganger i
+    dygnet, i tva manader, med en falsk "HA avviker"-varning i loggen.
+
+    "0.0 betyder ingen data" galler BARA migreringen i load_peaks, dar en
+    ny eller aterstalld input_number (initial: 0.0) inte far misstas for
+    en matning. Den kontrollen ligger nu pa ratt stalle.
     """
     out = []
     for key in PEAK_KEYS:
@@ -74,7 +81,7 @@ def read_peaks_from_ha(client):
             num = float(val) if val not in (None, "unknown", "unavailable") else None
         except (TypeError, ValueError):
             num = None
-        out.append(num if num is not None and num > 0.0 else None)
+        out.append(num)
     return tuple(out)
 
 
@@ -98,7 +105,14 @@ def load_peaks(state, client):
 
     # Migrering: state-filen ar aldre an denna kod och har inga toppar.
     # Las HA en gang och persistera - darefter ar filen kallan.
-    from_ha = read_peaks_from_ha(client)
+    #
+    # Har - och bara har - behandlas 0.0 som "ingen data": en ny eller
+    # aterstalld input_number (initial: 0.0) visar 0.0, och att migrera in
+    # det som manadens toppar vore att hitta pa en troskel. Lasningen i
+    # ovrigt (ensure_ha_mirror) maste se 0.0 som ett giltigt varde, annars
+    # kan den aldrig upptacka att spegeln redan ar korrekt under dec/jan.
+    from_ha = tuple(v if (v is not None and v > 0.0) else None
+                    for v in read_peaks_from_ha(client))
     if any(v is None for v in from_ha):
         raise RuntimeError(
             "P1/P2/P3 saknas bade i peak_state.json och i Home Assistant. "
