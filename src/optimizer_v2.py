@@ -172,8 +172,49 @@ def optimize_v2(soc_now_kwh: float,
         if day_q_indices:
             tot_load_eft = sum(E_load[t] for t in day_q_indices)
             tot_pv_eft = sum(E_pv[t] for t in day_q_indices)
-            # Tillgänglig energi från batteri (räkna med att vi har upp till 20 kWh användbart)
-            avail_batt = max(0.0, soc_now_kwh - SOC_MIN_KWH)
+            # Tillgänglig energi från batteri NÄR FÖNSTRET BÖRJAR (fix 2026-12-01).
+            #
+            # Tidigare: avail_batt = soc_now_kwh - SOC_MIN_KWH, dvs SOC vid
+            # PLANERINGSTILLFÄLLET. Mitt i natten är batteriet tomt -> golvet
+            # trodde att hela dagsbehovet måste importeras och hamnade ~3x för
+            # högt (2,30 i stället för 0,78 kW). Planen själv laddar ju
+            # batteriet i förväg (nattladdningen), så vid 07:00 finns energin.
+            #
+            # Nu räknas den laddning som hinner ske före fönstret. Två tak
+            # gäller, och det lägsta vinner:
+            #
+            #   1. TIDEN  — 10 kW * timmar_innan * ETA_CHG (hur mycket hinns med)
+            #   2. PLATSEN — SOC_MAX - soc_now (hur mycket får plats)
+            #
+            # Plats-taket är det viktiga. Utan det antog formeln att ett
+            # nästan tomt batteri hann bli fullt bara det fanns timmar nog —
+            # och då hade golvet blivit 0,52 kW även från 16 % SOC, dvs. vi
+            # hade bytt en övertro mot en annan. Med båda taken gäller:
+            #
+            #   tomt batteri mitt i natten  ->  hinner laddas, plats finns
+            #   tomt batteri 10 min innan   ->  hinner inte, golvet står kvar
+            #
+            # Vid beräkningstillfället (first_q = 0) är bägge tilläggen noll och
+            # formeln faller tillbaka på exakt det gamla beteendet — fixen rör
+            # alltså aldrig innevarande kvart, bara dagar framåt i horisonten.
+            #
+            # Varför det är rimligt att vara "optimistisk" här: värdet blir
+            # p_eft_prognos, som är ett GOLV för vad som är genomförbart.
+            # Sätts det för högt slutar villkoret att binda (det var buggen).
+            # Sätts det för lågt tvingas LP:n över taket och betalar
+            # P_peak_excess till P_TARIFF_RATE = 45 kr/kW — exakt samma pris
+            # som den riktiga tariffen. Felet är alltså aldrig dolt: det
+            # kostar vad det ska kosta, och LP:n ser det i förväg och kan
+            # välja att ladda batteriet i stället. Det är just den
+            # självkorrigeringen som uteblir när golvet ligger för högt.
+            first_q = day_q_indices[0]
+            pre_hours = first_q * 0.25
+            headroom_kwh = max(0.0, SOC_MAX_KWH - soc_now_kwh)
+            pre_charge_kwh = min(MAX_BATTERY_KW * pre_hours * ETA_CHG, headroom_kwh)
+            avail_batt = min(
+                SOC_MAX_KWH - SOC_MIN_KWH,
+                max(0.0, soc_now_kwh - SOC_MIN_KWH + pre_charge_kwh),
+            )
             net_energy_needed = max(0.0, tot_load_eft - tot_pv_eft - avail_batt)
             hours_eft = len(day_q_indices) * 0.25
             # Marginalen läggs här, uppströms — se P_EFT_MARGIN_PCT ovan.
@@ -204,7 +245,10 @@ def optimize_v2(soc_now_kwh: float,
             "p_tak": p_tak,
             "p_max": effective_p_max,
             "p_eft_prognos": p_eft_prognos,
-            "p_threshold": p_thresh
+            "p_threshold": p_thresh,
+            "avail_batt_kwh": avail_batt,
+            "net_energy_needed_kwh": net_energy_needed,
+            "hours_eft": hours_eft,
         }
 
     # Fix 6: logga tröskelns komponenter så att marginalen kan kalibreras mot
@@ -219,6 +263,12 @@ def optimize_v2(soc_now_kwh: float,
             print(f"[TROSKEL] {d} p_tak={v['p_tak']:.2f} P3={p3_historical_kw:.2f} "
                   f"P_max={v['p_max']:.2f} p_eft={v['p_eft_prognos']:.2f} "
                   f"-> p_thresh={v['p_threshold']:.2f} (drivande: {drivande})")
+            # Vilket batteri golvet räknade med. Utan den här raden går det
+            # inte att skilja "p_eft är hög för att lasten är hög" från
+            # "p_eft är hög för att batteriet räknades som tomt".
+            print(f"[P_EFT] {d} avail_batt={v['avail_batt_kwh']:.2f} kWh "
+                  f"netto_behov={v['net_energy_needed_kwh']:.2f} kWh "
+                  f"over {v['hours_eft']:.2f} h")
 
     # 4. Formulering av optimeringsvariabler:
     # Per kvart t:
