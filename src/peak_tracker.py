@@ -232,7 +232,11 @@ def update_and_get_peaks(client, now: datetime.datetime):
                     if hour_p_kw > p_max_today:
                         p_max_today = hour_p_kw
 
-            # Om dagens högsta timme ändrats, uppdatera state och P1-P3
+            # Om dagens högsta timme ändrats, skriv om dagens post.
+            #
+            # EN post per dygn, alltid dagens hogsta. Den laggs aldrig till -
+            # en dag med tre timmar over golvet (1.00, 1.76, 1.79) lamnar
+            # darfor bara 1.79 efter sig.
             if p_max_today > 0.0:
                 prev_day_peak = state["daily_peaks"].get(today_str, {}).get("peak_kw", 0.0)
                 if p_max_today > prev_day_peak:
@@ -242,33 +246,75 @@ def update_and_get_peaks(client, now: datetime.datetime):
                     }
                     save_peak_state(state)
 
-                    # Rogers regel: P1,P2,P3 = sort(P1, P2, max(P3, P_dagmax))
-                    #
-                    # Bara P3 kan hojas av en ny dagstopp - de tva ovriga ligger
-                    # per definition over P3 sedan tidigare. En ny dagstopp som
-                    # understiger P3 paverkar ingenting (den tranger inte in
-                    # bland manadens tre hogsta).
-                    #
-                    # Tidigare byggdes listan som sorted(all_peaks + [p1,p2,p3]),
-                    # men all_peaks innehaller redan de dygn som P1/P2/P3 vilar
-                    # pa. Varje topp raknades darfor bade som dagspost och som
-                    # P-varde, listan fylldes med dubbletter och P3 blev for hog.
-                    # Simulering 3000 manader: den regeln hade fel i 2708 fall,
-                    # Rogers regel i 0.
-                    new_p1, new_p2, new_p3 = sorted(
-                        [p1, p2, max(p3, p_max_today)], reverse=True)
+    # P1/P2/P3 harleds ur manadens DYGNSTOPPAR - varje kvart, inte bara nar
+    # en ny topp satts.
+    #
+    # Elbolaget raknar EN topp per dygn: den hogsta timmen. Mannadens P-varden
+    # ar de tre hogsta dygnstopparna pa atskilda dygn. Harledningen maste
+    # darfor ske ur daily_peaks, aldrig ur den egna P-listan.
+    #
+    # BUGGEN SOM RATTAS (2026-12-01): koden gjorde
+    #   sorted([p1, p2, max(p3, p_max_today)])
+    # vilket ar en inkrementell insattning. Varje gang dagens p_max steg skot
+    # den nya toppen in i listan och tryckte ned den forra - men bada ar samma
+    # dygn. Skarpt utfall 2026-12-01:
+    #   08:00 P1=1.00 P2=0.00 P3=0.00   (timme 07)
+    #   10:00 P1=1.76 P2=1.00 P3=0.00   (timme 09)
+    #   11:00 P1=1.79 P2=1.76 P3=1.00   (timme 10)
+    # Tre toppar fran EN dag. Elbolaget debiterar bara 1.79. P2 och P3 var
+    # fantomskuld: 1.76 kW * 45 kr = 79 kr/manad for toppar som aldrig raknas.
+    #
+    # Korningen ligger UTANFOR "ny topp"-villkoret med flit. En state-fil som
+    # redan bar fantomtoppar (som serverns gjorde vid fixens tillkomst) rattas
+    # da vid nasta kvart i stallet for att vanta pa en ny topp.
+    derived = sorted(
+        (v.get("peak_kw", 0.0) for v in state.get("daily_peaks", {}).values()),
+        reverse=True)
 
-                    if (new_p1, new_p2, new_p3) != (p1, p2, p3):
-                        print(f"[PEAK TRACKER] Ny timtopp uppnådd ({p_max_today} kW)! Uppdaterar HA...")
-                        # State-filen ar kallan: skriv den forst, spegla sedan.
-                        # Kraschar HA-anropet efterat ar vardena anda säkrade
-                        # och rattas vid nasta kvart av ensure_ha_mirror.
-                        state["p1"] = round(new_p1, 2)
-                        state["p2"] = round(new_p2, 2)
-                        state["p3"] = round(new_p3, 2)
-                        save_peak_state(state)
-                        set_peaks_in_ha(client, new_p1, new_p2, new_p3)
-                        p1, p2, p3 = new_p1, new_p2, new_p3
+    # Skyddsnat: bevara toppar som inte gar att harleda.
+    #
+    # daily_peaks ar ofullstandig for toppar som sattes innan den borjade
+    # skrivas (migrering fran HA, eller en aterstalld state-fil). Att harleda
+    # blint ur listan skulle da KASTA BORT manadens toppar - 6.31/6.05/4.34
+    # blev 2.44/2.28/0.0 for november nar servern korrigerades 2026-12-01.
+    #
+    # VILLKORET AR p1, INTE p3. P1 ar alltid korrekt: buggen la bara till
+    # toppar, den tog aldrig bort den hogsta. Ar P1 storre an allt som gar att
+    # harleda ur daily_peaks saknas alltsa historik fran fore daily_peaks
+    # fanns, och da ar P-listan den enda kallan till de topparna.
+    #
+    # Att i stallet testa p3 > harledd_p3 (forsta forsoket) triggade i det
+    # BUGGADE fallet och bevarade precis de fantomtoppar fixen ska ta bort:
+    # P3=1.00 > 0.0 => legacy = [1.79, 1.76, 1.00] => new = [1.79, 1.79,
+    # 1.76]. Fixen hade varit verkningslos i produktion.
+    top_derived = derived[0] if derived else 0.0
+    if p1 > top_derived + 1e-9:
+        legacy = state.setdefault("legacy_peaks", [])
+        before = list(legacy)
+        for v in (p1, p2, p3):
+            if v > 0.0 and not any(abs(v - x) < 0.005 for x in legacy):
+                legacy.append(round(v, 2))
+        legacy.sort(reverse=True)
+        state["legacy_peaks"] = legacy[:3]
+        # Persistera aven nar P-vardena inte andras - annars tappas
+        # legacy-listan vid omstart och nasta korning far borja om fran p1.
+        if state["legacy_peaks"] != before:
+            save_peak_state(state)
+
+    merged = sorted(derived + list(state.get("legacy_peaks", [])), reverse=True)
+    new_p1, new_p2, new_p3 = (merged + [0.0, 0.0, 0.0])[:3]
+    new_p1, new_p2, new_p3 = (round(new_p1, 2), round(new_p2, 2), round(new_p3, 2))
+
+    if (new_p1, new_p2, new_p3) != (round(p1, 2), round(p2, 2), round(p3, 2)):
+        print(f"[PEAK TRACKER] Manadens dygnstoppar ger P1={new_p1} P2={new_p2} "
+              f"P3={new_p3} kW (var {p1}/{p2}/{p3}). Uppdaterar.")
+        # State-filen ar kallan: skriv den forst, spegla sedan. Kraschar
+        # HA-anropet efterat ar vardena anda sakrade och rattas vid nasta
+        # kvart av ensure_ha_mirror.
+        state["p1"], state["p2"], state["p3"] = new_p1, new_p2, new_p3
+        save_peak_state(state)
+        set_peaks_in_ha(client, new_p1, new_p2, new_p3)
+        p1, p2, p3 = new_p1, new_p2, new_p3
 
     return p1, p2, p3, p_max_today, last_quarter_kw
 

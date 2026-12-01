@@ -80,7 +80,8 @@ P_EFT_MARGIN_PCT = 10.0       # marginal på p_eft_prognos, se nedan
 
 
 def get_tariff_floor_p_tak(dt: datetime.datetime) -> float:
-    """Säsongsgolv P_tak: 1.3 kW (nov, feb, mar), 1.6 kW (dec, jan)."""
+    """Säsongsgolv P_tak: 1.3 kW (nov, feb, mar), 1.3 kW (dec, jan — sankt
+    2026-12-01 med P_TAK_MARGIN_KW 0.3 under det dokumenterade 1.6)."""
     return get_p_dag_floor_kw(dt)
 
 

@@ -37,17 +37,38 @@ def is_effekttariff_day(dt: datetime.datetime) -> bool:
         return False
     return True
 
+# Marginal under säsongsgolvet, Rogers beslut 2026-12-01.
+#
+# VARFÖR HÄR OCH INTE PÅ p_thresh: p_thresh = max(p_tak, P3, P_max, p_eft).
+# P3 och P_max mäter toppar som REDAN inträffat - en marginal på dem kan bara
+# verka nar de redan ligger over golvet, dvs efter att skadan ar skedd. Att
+# dra av 0.3 fran P_max var dessutom verkningslost: P_max - 0.3 = 1.46 < 1.6
+# = p_tak, sa golvet vann alltid. p_tak ar den enda termen som ar en
+# policymarginal styrningen kan verka mot fran forsta kvarten.
+#
+# ATT ATERSTALLA: anvand det dokumenterade vardet 1.6 igen. Se
+# EFFEKTAVGIFT-GOLV-LOGIK.md avsnitt 3 - dar ar 1.6 motiverat med att
+# skillnaden mot teoretiskt optimum (~1.50) ar < 2 kr/manad, sa 1.3 ar
+# nastan-optimalt och kostar latt batterislitage. Margen ar en avvagning
+# mot prognosfel (median |fel| 0.12 kW, 90-percentil 2.37 kW i tariffonstret).
+P_TAK_MARGIN_KW = 0.3
+
+
 def get_p_dag_floor_kw(dt: datetime.datetime) -> float:
     """
     Säsongsgolv för effekttak P_dag (helgfria vardagar 07:00-20:00):
     Undviker onödigt batterislitage på baslast under milda dagar.
-    - December och Januari (kallast, hög baslast): 1.6 kW
+    - December och Januari (kallast, hög baslast): 1.6 kW (dokumenterat)
     - November, Februari och Mars (mildare vinter): 1.3 kW
     - Övriga månader (apr-okt): 0.0 kW
+
+    Dec/jan ar sankt med P_TAK_MARGIN_KW sedan 2026-12-01 (Rogers beslut).
+    Ovriga manader ar oforandrade - marginalen ar en vinterfraga, och under
+    apr-okt finns ingen effekttariff att ta marginal mot.
     """
     d = dt.date() if isinstance(dt, datetime.datetime) else dt
     if d.month in [12, 1]:
-        return 1.6
+        return 1.6 - P_TAK_MARGIN_KW
     elif d.month in [11, 2, 3]:
         return 1.3
     return 0.0
