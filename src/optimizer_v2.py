@@ -274,16 +274,23 @@ def optimize_v2(soc_now_kwh: float,
     # Per kvart t:
     # 0: E_grid_load (kWh)
     # 1..5: E_grid_batt_tier[0..4] (kWh) -> 5 konvexa segment för 0-2, 2-4, 4-6, 6-8, 8-10 kW
-    # 6: E_batt_load (kWh)
-    # 7: E_pv_load (kWh)
-    # 8: E_pv_batt (kWh)
-    # 9: E_pv_grid (kWh)
-    # 10: dP_chg (kWh ändring för växlingsdämpning)
+    # 6..10: E_batt_load_tier[0..4] (kWh) -> samma 5 segment för URLADDNING
+    # 11: E_pv_load (kWh)
+    # 12: E_pv_batt (kWh)
+    # 13: E_pv_grid (kWh)
+    # 14: dP_chg (kWh ändring laddning för växlingsdämpning)
+    # 15: dP_dis (kWh ändring urladdning för växlingsdämpning)
+    # 16: hy_chg (kWh, min(ladd[t], ladd[t-1]) — rabatt för intilliggande kvart)
+    #
+    # URLADDNINGSTRAPPAN (2026-12-03): urladdningen var tidigare EN variabel utan
+    # segment. Symmetrin med laddningen krävs för att utjämningen ska gälla båda
+    # riktningarna — annars kan LP:n lägga hela urladdningen i en enda kvart.
     num_tiers = 5
     tier_caps_kw = [2.0, 2.0, 2.0, 2.0, 2.0]     # Varje steg är 2 kW (totalt 10 kW)
-    tier_penalties = [0.04, 0.12, 0.20, 0.28, 0.36] # 0.04 kr/kW ökande per steg
+    tier_penalties = [0.04, 0.12, 0.20, 0.28, 0.36] # 0.04 kr/kWh ökande per steg
+    HYST_RATE = 0.05                              # 5 öre/kWh rabatt för intilliggande kvart
 
-    num_vars_per_t = 1 + num_tiers + 4 + 1  # 1 (grid_load) + 5 (tiers) + 4 (batt_load, pv_load, pv_batt, pv_grid) + 1 (dP)
+    num_vars_per_t = 1 + num_tiers + num_tiers + 3 + 2 + 1  # grid_load + 2 trappor + 3 pv + 2 dP + 1 hyst
     base_vars = T * num_vars_per_t
 
     # Slackvariabler för effekttariff: en variabel P_peak_excess per tariffdag
@@ -312,16 +319,24 @@ def optimize_v2(soc_now_kwh: float,
             c[idx + 1 + i] = p_in[t] + C_CYK_IN + tier_penalties[i] - (v_term * ETA_CHG)
 
         b_idx = idx + 1 + num_tiers
-        # E_batt_load: cyklingskostnad ut + ersätter terminalvärde (att tömma batteriet kostar framtida terminalvärde)
-        c[b_idx + 0] = C_CYK_OUT + (v_term / ETA_DIS)
+        # E_batt_load_tier_i: cyklingskostnad ut + terminalvärde + progressivt påslag
+        # (symmetri med laddtrappan — se variabellistan ovan)
+        for i in range(num_tiers):
+            c[b_idx + 0 + i] = C_CYK_OUT + (v_term / ETA_DIS) + tier_penalties[i]
 
         # Sol
-        c[b_idx + 1] = 0.0                           # pv->load (gratis)
-        c[b_idx + 2] = C_CYK_IN - (v_term * ETA_CHG) # pv->batt (cykling in men bygger terminalvärde)
-        c[b_idx + 3] = -p_out[t]                     # pv->grid (intäkt!)
+        c[b_idx + 5] = 0.0                           # pv->load (gratis)
+        c[b_idx + 6] = C_CYK_IN - (v_term * ETA_CHG) # pv->batt (cykling in men bygger terminalvärde)
+        c[b_idx + 7] = -p_out[t]                     # pv->grid (intäkt!)
 
-        # Växlingsdämpning dP
-        c[b_idx + 4] = 0.02                          # 2 öre per kWh ändring mellan kvartar
+        # Växlingsdämpning: 2 öre per kWh ändring mellan kvartar, båda riktningarna
+        c[b_idx + 8] = 0.02                          # dP_chg
+        c[b_idx + 9] = 0.02                          # dP_dis
+
+        # Hysteres: rabatt när laddning pågår i två kvartar i följd.
+        # Negativ koefficient => LP:n maximerar hy, och de två taken nedan
+        # tvingar hy = min(ladd[t], ladd[t-1]).
+        c[b_idx + 10] = -HYST_RATE
 
     # Kostnad för att överskrida tröskeln under effekttariff
     for d_idx in range(num_tariff_days):
@@ -355,8 +370,9 @@ def optimize_v2(soc_now_kwh: float,
         b_idx = idx + 1 + num_tiers
         row = np.zeros(total_vars)
         row[idx + 0] = 1.0     # grid_load
-        row[b_idx + 0] = 1.0   # batt_load
-        row[b_idx + 1] = 1.0   # pv_load
+        for i in range(num_tiers):
+            row[b_idx + 0 + i] = 1.0   # batt_load-tiers
+        row[b_idx + 5] = 1.0   # pv_load
         A_eq.append(row)
         b_eq.append(E_load[t])
 
@@ -365,49 +381,86 @@ def optimize_v2(soc_now_kwh: float,
         idx = t * num_vars_per_t
         b_idx = idx + 1 + num_tiers
         row = np.zeros(total_vars)
-        row[b_idx + 1] = 1.0   # pv_load
-        row[b_idx + 2] = 1.0   # pv_batt
-        row[b_idx + 3] = 1.0   # pv_grid
+        row[b_idx + 5] = 1.0   # pv_load
+        row[b_idx + 6] = 1.0   # pv_batt
+        row[b_idx + 7] = 1.0   # pv_grid
         A_eq.append(row)
         b_eq.append(E_pv[t])
 
-    # 3. Växlingsdämpning: dP_chg[t] >= |E_batt_chg[t] - E_batt_chg[t-1]|
+    # 3. Växlingsdämpning, BÅDA riktningarna:
+    #    dP_chg[t] >= |ladd[t] - ladd[t-1]|
+    #    dP_dis[t] >= |urladdn[t] - urladdn[t-1]|
+    # Två olikheter per riktning ger absolutbeloppet utan abs().
+    # Urladdningsdelen tillkom 2026-12-03 (symmetri; urladdningen drevs förut
+    # utan dämpning och kunde slå av och på mellan kvartar).
     for t in range(T):
         idx = t * num_vars_per_t
         b_idx = idx + 1 + num_tiers
-        row_pos = np.zeros(total_vars)
-        row_neg = np.zeros(total_vars)
 
-        row_pos[b_idx + 4] = -1.0
-        row_neg[b_idx + 4] = -1.0
+        for off_dp, off_src, is_charge in ((b_idx + 8, idx + 1, True),
+                                           (b_idx + 9, b_idx + 0, False)):
+            row_pos = np.zeros(total_vars)
+            row_neg = np.zeros(total_vars)
+            row_pos[off_dp] = -1.0
+            row_neg[off_dp] = -1.0
 
-        for i in range(num_tiers):
-            row_pos[idx + 1 + i] += 1.0
-            row_neg[idx + 1 + i] -= 1.0
-
-        if t > 0:
-            prev_idx = (t - 1) * num_vars_per_t
             for i in range(num_tiers):
-                row_pos[prev_idx + 1 + i] -= 1.0
-                row_neg[prev_idx + 1 + i] += 1.0
-            A_ub.append(row_pos)
-            b_ub.append(0.0)
-            A_ub.append(row_neg)
-            b_ub.append(0.0)
-        else:
-            # t == 0: jämför med prev_charge_kw
-            prev_e = prev_charge_kw * 0.25
-            A_ub.append(row_pos)
-            b_ub.append(prev_e)
-            A_ub.append(row_neg)
-            b_ub.append(-prev_e)
+                row_pos[off_src + i] += 1.0
+                row_neg[off_src + i] -= 1.0
 
-    # 4. Batteriets maxgräns urladdning per kvart: E_batt_load <= 10 kW * 0.25 = 2.5 kWh
+            if t > 0:
+                prev_idx = (t - 1) * num_vars_per_t
+                prev_src = (prev_idx + 1) if is_charge else (prev_idx + 1 + num_tiers)
+                for i in range(num_tiers):
+                    row_pos[prev_src + i] -= 1.0
+                    row_neg[prev_src + i] += 1.0
+                A_ub.append(row_pos); b_ub.append(0.0)
+                A_ub.append(row_neg); b_ub.append(0.0)
+            else:
+                # t == 0: jämför mot föregående kvarts faktiska effekt.
+                # Urladdningen vid horisontens start är inte känd på samma sätt
+                # som laddningen; 0,0 är ett konservativt val (ingen dämpning
+                # mot det förflutna den första kvarten).
+                prev_e = (prev_charge_kw * 0.25) if is_charge else 0.0
+                A_ub.append(row_pos); b_ub.append(prev_e)
+                A_ub.append(row_neg); b_ub.append(-prev_e)
+
+    # 3b. Hysteres: hy_chg[t] <= ladd[t] OCH hy_chg[t] <= ladd[t-1]
+    #     Med negativ kostnad (-HYST_RATE) maximerar LP:n hy, så de två taken
+    #     tvingar hy = min(ladd[t], ladd[t-1]). Ger en kontinuitetsrabatt som
+    #     motverkar att en påbörjad laddning bryts av en liten prisändring.
+    #
+    #     OBS: hy_chg[0] MÅSTE ha eget tak. Utan det har variabeln negativ
+    #     kostnad och ingen övre gräns, och LP:n blir obegränsad (HiGHS:
+    #     "The problem is unbounded"). Fällan kostade en felsökning 2026-12-03.
     for t in range(T):
         idx = t * num_vars_per_t
         b_idx = idx + 1 + num_tiers
         row = np.zeros(total_vars)
-        row[b_idx + 0] = 1.0
+        row[b_idx + 10] = 1.0
+        if t == 0:
+            A_ub.append(row); b_ub.append(0.0)
+        else:
+            for i in range(num_tiers):
+                row[idx + 1 + i] -= 1.0
+            A_ub.append(row); b_ub.append(0.0)
+
+            row2 = np.zeros(total_vars)
+            row2[b_idx + 10] = 1.0
+            prev_idx = (t - 1) * num_vars_per_t
+            for i in range(num_tiers):
+                row2[prev_idx + 1 + i] -= 1.0
+            A_ub.append(row2); b_ub.append(0.0)
+
+    # 4. Batteriets maxgräns urladdning per kvart: sum(tiers) <= 10 kW * 0.25 = 2.5 kWh
+    #    (trappan kan aldrig nå över taket ändå — 5 x 0,5 = 2,5 — men raden är
+    #    kvar som explicit skydd om stegstorlekarna ändras)
+    for t in range(T):
+        idx = t * num_vars_per_t
+        b_idx = idx + 1 + num_tiers
+        row = np.zeros(total_vars)
+        for i in range(num_tiers):
+            row[b_idx + 0 + i] = 1.0
         A_ub.append(row)
         b_ub.append(MAX_BATTERY_KW * 0.25)
 
@@ -422,10 +475,11 @@ def optimize_v2(soc_now_kwh: float,
             for i in range(num_tiers):
                 row_upper[idx + 1 + i] += ETA_CHG
                 row_lower[idx + 1 + i] -= ETA_CHG
-            row_upper[b_idx + 2] += ETA_CHG     # pv_batt
-            row_lower[b_idx + 2] -= ETA_CHG
-            row_upper[b_idx + 0] -= (1.0 / ETA_DIS) # batt_load
-            row_lower[b_idx + 0] += (1.0 / ETA_DIS)
+            row_upper[b_idx + 6] += ETA_CHG     # pv_batt
+            row_lower[b_idx + 6] -= ETA_CHG
+            for i in range(num_tiers):
+                row_upper[b_idx + 0 + i] -= (1.0 / ETA_DIS) # batt_load-tiers
+                row_lower[b_idx + 0 + i] += (1.0 / ETA_DIS)
 
         # SOC(k) <= SOC_MAX_KWH
         A_ub.append(row_upper)
@@ -559,11 +613,14 @@ def optimize_v2(soc_now_kwh: float,
         bounds.append((0.0, None)) # grid_load
         for i in range(num_tiers):
             bounds.append((0.0, tier_caps_kw[i] * 0.25)) # grid_batt tiers (max 2 kW per tier = 0.5 kWh)
-        bounds.append((0.0, MAX_BATTERY_KW * 0.25))     # batt_load
+        for i in range(num_tiers):
+            bounds.append((0.0, tier_caps_kw[i] * 0.25)) # batt_load tiers (urladdning, symmetrisk)
         bounds.append((0.0, None))                     # pv_load
         bounds.append((0.0, MAX_BATTERY_KW * 0.25))     # pv_batt
         bounds.append((0.0, None))                     # pv_grid
         bounds.append((0.0, None))                     # dP_chg
+        bounds.append((0.0, None))                     # dP_dis
+        bounds.append((0.0, None))                     # hy_chg (taket sätts som bivillkor)
 
     for d_idx in range(num_tariff_days):
         bounds.append((0.0, None))                     # P_peak_excess
@@ -589,10 +646,10 @@ def optimize_v2(soc_now_kwh: float,
 
         g_load = sol[idx + 0]
         g_batt = sum(sol[idx + 1 + i] for i in range(num_tiers))
-        b_load = sol[b_idx + 0]
-        p_load = sol[b_idx + 1]
-        p_batt = sol[b_idx + 2]
-        p_grid = sol[b_idx + 3]
+        b_load = sum(sol[b_idx + 0 + i] for i in range(num_tiers))
+        p_load = sol[b_idx + 5]
+        p_batt = sol[b_idx + 6]
+        p_grid = sol[b_idx + 7]
         ev_kw = ev_grid_kw[t]
 
         # SOC vid kvartens start
