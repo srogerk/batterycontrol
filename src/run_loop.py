@@ -3,7 +3,8 @@
 Styrloop för batteristyrning (körs varje kvart via cron).
 Använder Optimizer v2 (HiGHS LP, 25 kWh nominell, mjuk laddning, effekttariff P_tak, skyddad elbilsladdning).
 
-Backup av v1 finns i: src/run_loop_v1.py och src/optimizer.py.
+v1-vagen (run_loop_v1.py, optimizer.optimize_48h) togs bort 2026-12-03 som död kod.
+src/optimizer.py finns kvar men bara för de delade hjälpfunktionerna.
 """
 
 import sys
