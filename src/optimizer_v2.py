@@ -823,27 +823,46 @@ def main():
     # 3c. "Rädda timmen": mät vad innevarande klocktimme redan förbrukat så att
     #     LP:n inte tillåter full effekt i de kvarvarande kvartarna.
     #
-    #     Tröskeln måste vara SAMMA som LP:ns effekttariffrad använder
-    #     (max(p_tak, P3, p_eft_prognos)). Att mäta mot bara säsongsgolvet
-    #     1.3 kW vore strängare än nödvändigt och skulle ladda ur batteriet
-    #     i onödan — LP:n tillåter ju upp till 2.49 kW innan P3-toppen höjs.
+    #     KÖRS DYGNET RUNT sedan 2026-12-04.
+    #
+    #     Fram till dess låg hela anropet innanför `is_effekttariff_day(now) and
+    #     7 <= now.hour < 20`, medan 13,5 kW-raden längre ned i denna funktion
+    #     gäller ALLA klocktimmar. Utanför fönstret blev hour_used_kwh = None,
+    #     alltså E_now = 0, och varje kvartskörning fick en NY full budget på
+    #     13,5 kWh. Nattladdningen trappade därför upp obemärkt:
+    #
+    #       2 dec 23:00-24:00  ladda 0 -> 6 -> 8 -> 10 kW  = 14,37 kWh
+    #
+    #     Taket var alltså verksamt bara inne i tariffönstret, där importen
+    #     aldrig är i närheten av det (mätt 30 nov-4 dec: högsta timme i
+    #     fönstret 3,03 kWh, median 1,03). Utanför fönstret, där nattladdningen
+    #     ligger, var det blint.
+    #
+    #     Tröskeln här används BARA till diagnostiken (allowed_kw/over_kw och
+    #     describe-raden) samt till hour_threshold_kw, som LP:n inte läser
+    #     (ANVÄNDS INTE sedan 2026-11-17). LP:n styrs enbart av hour_used_kwh.
+    #     Inne i fönstret är tröskeln samma som tariffraden använder
+    #     (max(p_tak, P3)); utanför finns ingen tariff att mäta mot, så där
+    #     rapporteras avtalsgränsen MAX_GRID_HOUR_KW.
     rescue_progress = None
     hour_used_kwh = None
     hour_threshold_kw = None
-    if is_effekttariff_day(now) and 7 <= now.hour < 20:
-        p_tak_now = get_tariff_floor_p_tak(now)
-        try:
+    try:
+        if is_effekttariff_day(now) and 7 <= now.hour < 20:
+            p_tak_now = get_tariff_floor_p_tak(now)
             # Prognosen för dagen finns först efter att day_eft_prognos byggts,
             # men p_eft_prognos är en konservativ skattning som bara höjer taket.
             # Använd det som redan är känt här; P3 är i praktiken styrande.
             p_now = max(p_tak_now, p3_hist)
-            rescue_progress = rescue_hour_mod.hour_progress(client, now, p_now)
-            hour_used_kwh, hour_threshold_kw = rescue_hour_mod.apply_to_optimizer(
-                rescue_progress, p_now)
-            print(rescue_hour_mod.describe(rescue_progress))
-        except Exception as exc:
-            print(f"[RADDA TIMMEN] kunde inte berakna: {exc}")
-            hour_used_kwh = hour_threshold_kw = None
+        else:
+            p_now = MAX_GRID_HOUR_KW
+        rescue_progress = rescue_hour_mod.hour_progress(client, now, p_now)
+        hour_used_kwh, hour_threshold_kw = rescue_hour_mod.apply_to_optimizer(
+            rescue_progress, p_now)
+        print(rescue_hour_mod.describe(rescue_progress))
+    except Exception as exc:
+        print(f"[RADDA TIMMEN] kunde inte berakna: {exc}")
+        hour_used_kwh = hour_threshold_kw = None
 
     print(f"Startar v2 HiGHS LP-optimering: SOC={soc_pct:.1f}% ({soc_kwh:.2f} kWh), horisont T={T} kvartar ({T/4:.2f} h).")
     t0 = time.time()

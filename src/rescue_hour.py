@@ -29,7 +29,18 @@ SOC_ENTITY = "sensor.solis_s6_eh1p_battery_soc"
 
 # En mätarställning som hoppar bakåt eller framåt orimligt mycket är ingen
 # riktig förbrukning — antingen en omstart eller en felaktig avläsning.
-MAX_PLAUSIBLE_KWH = 15.0
+#
+# HÖJT 15,0 -> 20,0 (2026-12-04). Gränsen måste ligga över vad som FYSISKT kan
+# importeras under en timme, annars slår den till på en fullt legitim timme och
+# gör exakt den skada den ska skydda mot: hour_progress returnerar applicable=
+# False, apply_to_optimizer ger hour_used_kwh=None, LP:n får E_now=0 och en ny
+# full 13,5 kWh-budget — samma blinda fläck som 24/7-fixen stängde.
+#
+# Fysiskt tak: 25 A x 3 x 230 V = 17,25 kW => 17,25 kWh under en timme.
+# Uppmätt värsta timme i driften 14,37 kWh (2 dec 23-24), dvs. 0,6 kWh under
+# den gamla gränsen. 20,0 ger marginal över 17,25 men fångar fortfarande en
+# verklig mätarglitch (dubbelavläsning, enhet kWh/kWh, omstartshopp).
+MAX_PLAUSIBLE_KWH = 20.0
 
 
 def _to_utc(value):
