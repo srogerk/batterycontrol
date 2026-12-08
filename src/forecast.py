@@ -82,6 +82,54 @@ def save_state(state):
     with open(PERSISTENCE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
+def build_solcast_lookup(solcast_raw, tz_local):
+    """Solcast-punkter -> {"YYYY-MM-DD HH:MM" (lokal tid, halvtimme): kW}.
+
+    2026-12-08 (Rogers beslut): anvander P10 (`pv_estimate10`) i stallet for
+    `pv_estimate`. Solcast levererar tre kvantiler per halvtimme; P10 ar den
+    forsiktiga - "90 % chans att det blir minst sa har mycket".
+
+    Skalet, matt 2026-12-08 over 50 prognospunkter 4-7 dec: felet ar
+    ASYMMETRISKT. 28 % av fallen var prognosen mer an 0,5 kW for hog, vilket
+    far LP:n att tro att solen racker, sa den valjer urladdning 0 och
+    importtoppen gar rakt igenom - det ar den som kostar effektavgift. Bara
+    2 % var mer an 0,5 kW for lag, och det kostar ingenting: batteriet tar
+    bara lite mer. Att hellre underskatta solen an overskatta den ar alltsa
+    ratt riktning, och P10 gor precis det.
+
+    Uppmatt skillnad samma dag (8 dec kl 12): pv_estimate 3,22 mot P10 2,54.
+
+    FIELDBRIST: en punkt utan pv_estimate10 far ALDRIG bli 0,0 - det vore en
+    tyst solnolla som stanger av laddningen en solig dag. Vi faller tillbaka
+    pa pv_estimate; finns inte den heller hoppar vi over punkten, sa att
+    anroparens `.get(key, 0.0)` inte kan forvandla ett trasigt falt till sol.
+    """
+    lookup = {}
+    for item in solcast_raw:
+        dt_str = item.get("period_start")
+        if not dt_str:
+            continue
+        try:
+            dt = datetime.datetime.fromisoformat(dt_str).astimezone(tz_local)
+        except (TypeError, ValueError):
+            print(f"VARNING: Solcast-punkt {dt_str} hade olasbart period_start "
+                  f"- hoppar over")
+            continue
+
+        value = item.get("pv_estimate10")
+        if value is None:
+            value = item.get("pv_estimate")
+            if value is not None:
+                print(f"VARNING: Solcast-punkt {dt_str} saknade pv_estimate10 "
+                      f"- anvander pv_estimate {value}")
+        try:
+            lookup[dt.strftime("%Y-%m-%d %H:%M")] = float(value)
+        except (TypeError, ValueError):
+            print(f"VARNING: Solcast-punkt {dt_str} hade inget giltigt "
+                  f"pv_estimate10/pv_estimate - hoppar over")
+    return lookup
+
+
 def generate_15m_timestamps(start_dt, steps=192):
     # Runda start_dt till närmaste föregående kvart
     minute = (start_dt.minute // 15) * 15
@@ -192,16 +240,7 @@ def main():
             print(f"VARNING: SMHI-punkt {dt_str} hade inget giltigt temperaturvarde - hoppar over")
 
     # Bygg Solcast lookup per halvtimme i lokal svensk tid
-    solcast_by_period = {}
-    for item in solcast_raw:
-        dt_str = item.get("period_start")
-        if not dt_str:
-            continue
-        dt = datetime.datetime.fromisoformat(dt_str).astimezone(tz_local)
-        try:
-            solcast_by_period[dt.strftime("%Y-%m-%d %H:%M")] = float(item["pv_estimate"])
-        except (KeyError, TypeError, ValueError):
-            print(f"VARNING: Solcast-punkt {dt_str} hade inget giltigt pv_estimate - hoppar over")
+    solcast_by_period = build_solcast_lookup(solcast_raw, tz_local)
 
     # 4. Skapa 192 kvartar (48 h) i lokal svensk tid
     now = datetime.datetime.now(tz_local)
