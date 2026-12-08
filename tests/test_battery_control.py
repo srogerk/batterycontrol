@@ -332,9 +332,10 @@ class ModeIdleGridTest(unittest.TestCase):
     def test_work_mode_is_peak_shaving(self):
         self.assertEqual(value_of(self.a, bc.ENTITY["peak_shaving"]), "on")
 
-    def test_peak_max_grid_falls_back_to_avtalstak_without_threshold(self):
-        # Utan troskel (helg, utanfor 07-20) ar beteendet oforandrat: 14 kW.
-        self.assertEqual(value_of(self.a, bc.ENTITY["peak_max_grid"]), 14000)
+    def test_peak_max_grid_falls_back_to_avtal_margin_without_threshold(self):
+        # Utan troskel (helg, utanfor 07-20) satts avtalsmarginalen 13,5 kW -
+        # inte 14 kW rakt av. Samma marginal som optimizer_v2.MAX_GRID_HOUR_KW.
+        self.assertEqual(value_of(self.a, bc.ENTITY["peak_max_grid"]), 13500)
 
     def test_peak_max_grid_is_the_tariff_threshold(self):
         # 2026-12-08: taket ar tariffens troskel, inte avtalstaket. 14 kW band
@@ -342,18 +343,32 @@ class ModeIdleGridTest(unittest.TestCase):
         acts = actions_for(bc.MODE_IDLE_GRID, threshold_kw=1.79)
         self.assertEqual(value_of(acts, bc.ENTITY["peak_max_grid"]), 1790)
 
-    def test_peak_max_grid_clamps_to_register_range(self):
-        # 43488 tar inte mer an 15 kW, och ett tak under baslasten ar meningslost.
-        self.assertEqual(
-            value_of(actions_for(bc.MODE_IDLE_GRID, threshold_kw=99.0),
-                     bc.ENTITY["peak_max_grid"]),
-            bc.PEAK_GRID_MAX_W,
-        )
+    def test_peak_max_grid_never_exceeds_avtal_margin(self):
+        # 2026-12-08 (Roger): aldrig över 13,5 kW, oavsett vad troskeln sager.
+        # TIMHEDLET halls av LP:ns hart tak pa MAX_GRID_HOUR_KW, inte av denna rad
+        # - men det momentana taket ska anda inte ga over avtalsnivan.
+        for thr in (99.0, 20.0, 14.0):
+            self.assertEqual(
+                value_of(actions_for(bc.MODE_IDLE_GRID, threshold_kw=thr),
+                         bc.ENTITY["peak_max_grid"]),
+                13500,
+                f"troske {thr} kW gav ett tak over avtalsmarginalen",
+            )
+        self.assertEqual(bc.IDLE_GRID_MAX_W, 13500)
+
+    def test_peak_max_grid_clamps_to_floor(self):
+        # Ett tak under huslastens baslast ar meningslost.
         self.assertEqual(
             value_of(actions_for(bc.MODE_IDLE_GRID, threshold_kw=0.1),
                      bc.ENTITY["peak_max_grid"]),
             bc.IDLE_GRID_MIN_CAP_W,
         )
+
+    def test_register_max_still_applies_to_charge_mode(self):
+        # Lage a maste tacka huslasten under laddning -> registrets 15 kW dar.
+        # Konstanterna ar olika och ska forbli olika.
+        self.assertEqual(bc.PEAK_GRID_MAX_W, 15000)
+        self.assertGreater(bc.PEAK_GRID_MAX_W, bc.IDLE_GRID_MAX_W)
 
     def test_peak_baseline_soc_is_100(self):
         self.assertEqual(value_of(self.a, bc.ENTITY["peak_baseline_soc"]), 100)

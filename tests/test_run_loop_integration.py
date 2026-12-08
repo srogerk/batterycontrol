@@ -151,11 +151,12 @@ class FullCycleTest(unittest.TestCase):
             c.written(bc.ENTITY["charge_limit_power"]), bc.CHARGE_LIMIT_IDLE_W
         )
 
-    def test_idle_cycle_without_tariff_keeps_avtalstak(self):
-        # Utanfor tariffonstret finns ingen troskel -> oforandrat beteende.
+    def test_idle_cycle_without_tariff_keeps_avtal_margin(self):
+        # Utanfor tariffonstret finns ingen troskel -> avtalsmarginalen 13,5 kW
+        # (samma tal som optimizer_v2.MAX_GRID_HOUR_KW), inte 14 kW rakt av.
         mode, _, c = run_cycle(is_tariff_window=True, p_threshold_kw=None)
         self.assertEqual(mode, bc.MODE_IDLE_GRID)
-        self.assertEqual(c.written(bc.ENTITY["peak_max_grid"]), 14000)
+        self.assertEqual(c.written(bc.ENTITY["peak_max_grid"]), 13500)
 
     def test_night_idle_cycle_floors_discharge(self):
         mode, _, c = run_cycle(is_tariff_window=False)

@@ -134,15 +134,36 @@ MAX_CHARGE_SOC = 100
 # aldrig kan dra ur batteriet under reservnivan.
 SAFE_BACKUP_SOC = 15
 
-# Spec 7e: inaktivt batteri via nateffekt = 14 kW. Avtalstak pa timmedel.
+# Spec 7e: inaktivt batteri via nateffekt.
 #
-# 2026-12-08: behallet som FALLBACK nar ingen effekttariff-troskel finns
-# (helg, eller utanfor 07-20). Inom tariffonstret anvands i stallet troskeln,
-# unpredictabel.
-# Se _idle_grid_cap_w() nedan.
-PEAK_IDLE_GRID_W = 14000
+# 2026-12-08 (Rogers beslut): taket ar inte avtalstaket 14 kW rakt av. Nätavtalet
+# ar 14 kW effektniva (Göteborg Energi, särskilda avtalsvillkor p. 3.8) och
+# optimizer_v2.MAX_GRID_HOUR_KW satter redan 13,5 kW som marginal mot det -
+# "marginal mot avtal 14 kW", se rad 9 dar. Samma marginal ska gälla har,
+# annars ar de tva taken osams om samma avtalsgrans.
+#
+# VIKTIG SKILLNAD: 13,5 kW ar ett TIMMEDEL. Detta ar ett MOMENTANT tak.
+# En spik pa 14 kW i tva sekunder bryter inget avtal - timmedlet gor det.
+# Darfor vore det fel att sanka det momentana taket till 13,5 av det skalet
+# allena; marginalen har ar arvtagaren till avtalsgransen, inte en energistyrning.
+# (Timmedlet halls av LP:ns hart tak pa MAX_GRID_HOUR_KW, inte av denna rad.)
+
+# Hogsta momentana nattak som nagonsin satts i lage e, oavsett troskel.
+# Marginal mot avtalets 14 kW - samma tal som optimizer_v2.MAX_GRID_HOUR_KW.
+#
+# Detta ar den ENDA sanningen for lage e: bade fallbacken (ingen troskel) och
+# klampens ovre grans. Tidigare fanns aven PEAK_IDLE_GRID_W = 14000 som
+# fallback, men den blev verkningslos nar klampen ar 13,5 - en konstant som
+# aldrig far effekt ar en falla for den som laser koden nasta gang.
+IDLE_GRID_MAX_W = 13500
+
+# Bakåtkompatibelt namn (minnesnoder och tester refererar det). Samma varde.
+PEAK_IDLE_GRID_W = IDLE_GRID_MAX_W
 
 # Register 43488 har max 15000 i integrationen (hybrid_sensors).
+# OBS: detta ar REGISTRETS tak, inte avtalets. Anvands bara i lage a (laddning)
+# dar porten maste tacka huslasten, och som ovre klamp. Läge e klampas till
+# IDLE_GRID_MAX_W - se _idle_grid_cap_w().
 PEAK_GRID_MAX_W = 15000
 
 # Lagsta tak som satts i lage e. Under detta ar inverterns egen reglering
@@ -268,16 +289,18 @@ def _idle_grid_cap_w(threshold_kw: float | None) -> int:
 
     Inom effekttariffen ar taket tariffens troskel: det ar den niva som
     faktiskt kostar pengar att overskrida. Utan troskel (helg, utanfor 07-20,
-    eller graspade data) falls tillbaka pa avtalstaket 14 kW - samma varde som
-    lage e alltid haft, sa beteendet utanfor fonstret ar oforandrat.
+    eller graspade data) falls tillbaka pa PEAK_IDLE_GRID_W.
 
-    Klampas till [IDLE_GRID_MIN_CAP_W, PEAK_GRID_MAX_W]: registret 43488 tar
-    inte mer an 15 kW, och ett tak under huslastens baslast ar meningslost.
+    Klampas till [IDLE_GRID_MIN_CAP_W, IDLE_GRID_MAX_W]: ett tak over 13,5 kW
+    ar ingen marginal mot avtalets 14 kW, och ett tak under huslastens baslast
+    ar meningslost. (Registret sjalvt tar upp till PEAK_GRID_MAX_W = 15 kW,
+    men det ar en annan grans - se kommentaren vid konstanterna.)
     """
     if threshold_kw is None or threshold_kw <= 0:
-        return PEAK_IDLE_GRID_W
-    cap_w = int(round(float(threshold_kw) * 1000.0))
-    return max(IDLE_GRID_MIN_CAP_W, min(PEAK_GRID_MAX_W, cap_w))
+        raw_w = IDLE_GRID_MAX_W
+    else:
+        raw_w = int(round(float(threshold_kw) * 1000.0))
+    return max(IDLE_GRID_MIN_CAP_W, min(IDLE_GRID_MAX_W, raw_w))
 
 
 def choose_mode(
@@ -741,7 +764,7 @@ def build_actions(
             "peak_max_grid",
             cap_w,
             f"spec 7e: nattak {cap_w} W (effekttariffens troskel"
-            + (f" {threshold_kw:.2f} kW" if threshold_kw else " - ingen troskel, avtalstaket")
+            + (f" {threshold_kw:.2f} kW" if threshold_kw else " saknas - avtalstakets marginal")
             + ")",
         )
     )
