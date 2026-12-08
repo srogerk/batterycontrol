@@ -238,6 +238,12 @@ def main():
         is_tariff_window=is_tariff_window,
     )
 
+    # Effekttariffens troskel for innevarande kvart. Lage e satter inverterns
+    # importtak till denna niva (2026-12-08) sa att peak shaving faktiskt
+    # binder mellan kvartsvarven. `tariff_threshold_kw` ar None utanfor
+    # tariffonstret - da faller battery_control tillbaka pa avtalstaket.
+    threshold_kw = plan_attrs.get("p_threshold_kw")
+
     actions = bc.build_actions(
         control_mode,
         charge_kw=next_grid_charge_kw,
@@ -245,6 +251,7 @@ def main():
         grid_import_kw=next_grid_import_kw,
         voltage=battery_voltage,
         now=now_local,
+        threshold_kw=threshold_kw,
     )
 
     target_charge_amps = bc.charge_current_a(next_grid_charge_kw, battery_voltage)

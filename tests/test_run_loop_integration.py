@@ -44,8 +44,13 @@ class FakeClient:
 
 
 def run_cycle(*, charge_kw=0.0, discharge_kw=0.0, grid_import_kw=0.0,
-              is_tariff_window=False, now=None, voltage=400.0, dry_run=False):
-    """En kvarts styrning, exakt som run_loop gor den."""
+              is_tariff_window=False, now=None, voltage=400.0, dry_run=False,
+              p_threshold_kw=1.79):
+    """En kvarts styrning, exakt som run_loop gor den.
+
+    p_threshold_kw speglar `p_threshold_kw` ur sensor.batterycontrol_plan_now
+    (None utanfor effekttariffonstret).
+    """
     now = now or datetime.datetime(2026, 11, 23, 12, 30, 0)
     mode = bc.choose_mode(
         charge_kw=charge_kw,
@@ -59,6 +64,7 @@ def run_cycle(*, charge_kw=0.0, discharge_kw=0.0, grid_import_kw=0.0,
         grid_import_kw=grid_import_kw,
         voltage=voltage,
         now=now,
+        threshold_kw=p_threshold_kw,
     )
     client = FakeClient()
     bc.execute(actions, client, dry_run=dry_run, logger=lambda *_: None)
@@ -127,14 +133,29 @@ class FullCycleTest(unittest.TestCase):
              if x["entity_id"] == bc.ENTITY["self_use"]],
         )
 
-    def test_tariff_idle_cycle_uses_14kw_cap(self):
+    def test_tariff_idle_cycle_uses_tariff_cap(self):
+        # 2026-12-08: taket ar tariffens troskel, inte avtalstaket 14 kW. Med
+        # 14 kW band aldrig peak shaving - en topp pa 3,25 kW gick rakt igenom
+        # 4 dec 11-13 medan batteriet stod i idle-ps.
         mode, _, c = run_cycle(is_tariff_window=True)
         self.assertEqual(mode, bc.MODE_IDLE_GRID)
-        self.assertEqual(c.written(bc.ENTITY["peak_max_grid"]), 14000)
-        # 0 ar ogiltigt i enheten -> fri urladdning (matt 3 064 W 2026-11-25).
+        self.assertEqual(c.written(bc.ENTITY["peak_max_grid"]), 1790)
+        # Gransen maste sla tillat urladdning, annars kan taket inte hallas.
         self.assertEqual(
-            c.written(bc.ENTITY["discharge_limit_power"]), bc.DISCHARGE_LIMIT_IDLE_W
+            c.written(bc.ENTITY["discharge_limit_power"]),
+            bc.DISCHARGE_LIMIT_ACTIVE_W,
         )
+        # ... och laddporten maste vara stangd, annars kan taket trigga
+        # natladdning (larmet 2026-11-25: 9,7 kW tre ganger).
+        self.assertEqual(
+            c.written(bc.ENTITY["charge_limit_power"]), bc.CHARGE_LIMIT_IDLE_W
+        )
+
+    def test_idle_cycle_without_tariff_keeps_avtalstak(self):
+        # Utanfor tariffonstret finns ingen troskel -> oforandrat beteende.
+        mode, _, c = run_cycle(is_tariff_window=True, p_threshold_kw=None)
+        self.assertEqual(mode, bc.MODE_IDLE_GRID)
+        self.assertEqual(c.written(bc.ENTITY["peak_max_grid"]), 14000)
 
     def test_night_idle_cycle_floors_discharge(self):
         mode, _, c = run_cycle(is_tariff_window=False)

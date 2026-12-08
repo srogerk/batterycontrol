@@ -928,6 +928,16 @@ def main():
             # peak_shaving-tak till detta varde - det ar samma storhet som
             # balansformeln Phus - Ppv = Pnat + Pbatt loser ut.
             "next_grid_import_kw": q0.get("grid_import_kw", 0.0),
+            # Effekttariffens troskel for innevarande kvart. Lage e satter
+            # inverterns importtak till detta varde (2026-12-08) - utan
+            # nyckeln har har faller styrningen tillbaka pa avtalstaket
+            # 14 kW och peak shaving binder aldrig. `None` utanfor fonstret.
+            #
+            # ANLEDNINGEN till att den maste sta i plan_now OCH inte bara i
+            # batterycontrol_plan: run_loop.py:178 laser `_plan_now`. Att lagga
+            # vardet bara i den stora planen ar en tyst no-op - exakt samma
+            # fel som p_threshold_kw hade innan den har raden fanns.
+            "p_threshold_kw": q0.get("tariff_threshold_kw"),
             "target_soc_percent": q0["soc_pct"],
             # Priset for innevarande kvart. run_loop publicerar det i
             # batterycontrol_now, sa att det uppmatta objektet bär samma

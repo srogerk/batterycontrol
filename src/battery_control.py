@@ -135,10 +135,21 @@ MAX_CHARGE_SOC = 100
 SAFE_BACKUP_SOC = 15
 
 # Spec 7e: inaktivt batteri via nateffekt = 14 kW. Avtalstak pa timmedel.
+#
+# 2026-12-08: behallet som FALLBACK nar ingen effekttariff-troskel finns
+# (helg, eller utanfor 07-20). Inom tariffonstret anvands i stallet troskeln,
+# unpredictabel.
+# Se _idle_grid_cap_w() nedan.
 PEAK_IDLE_GRID_W = 14000
 
 # Register 43488 har max 15000 i integrationen (hybrid_sensors).
 PEAK_GRID_MAX_W = 15000
+
+# Lagsta tak som satts i lage e. Under detta ar inverterns egen reglering
+# meningslos (den kan inte Halla ett tak under huslasten utan att ta allt fran
+# batteriet) och risken for pendling okar. 1000 W ar huslastens normalniva
+# minus marginal.
+IDLE_GRID_MIN_CAP_W = 1000
 
 # Spec 7c: urladdning styrd pa nateffekt kraver att batteriet FAR ladda ur.
 # Vi satter en hog explicit grans i stallet for att lita pa att 0 = "obegransad"
@@ -252,6 +263,23 @@ def charge_current_a(charge_kw: float, voltage: float) -> float:
     return round(max(0.0, min(BMS_MAX_CHARGE_A, amps)), 1)
 
 
+def _idle_grid_cap_w(threshold_kw: float | None) -> int:
+    """Nattak for lage e (inaktivt, nateffekt) - i watt.
+
+    Inom effekttariffen ar taket tariffens troskel: det ar den niva som
+    faktiskt kostar pengar att overskrida. Utan troskel (helg, utanfor 07-20,
+    eller graspade data) falls tillbaka pa avtalstaket 14 kW - samma varde som
+    lage e alltid haft, sa beteendet utanfor fonstret ar oforandrat.
+
+    Klampas till [IDLE_GRID_MIN_CAP_W, PEAK_GRID_MAX_W]: registret 43488 tar
+    inte mer an 15 kW, och ett tak under huslastens baslast ar meningslost.
+    """
+    if threshold_kw is None or threshold_kw <= 0:
+        return PEAK_IDLE_GRID_W
+    cap_w = int(round(float(threshold_kw) * 1000.0))
+    return max(IDLE_GRID_MIN_CAP_W, min(PEAK_GRID_MAX_W, cap_w))
+
+
 def choose_mode(
     *,
     charge_kw: float,
@@ -343,6 +371,7 @@ def build_actions(
     grid_import_kw: float = 0.0,
     voltage: float = DEFAULT_VOLTAGE,
     now: datetime.datetime | None = None,
+    threshold_kw: float | None = None,
 ) -> list[dict]:
     """Bygger den kompletta listan av tjansteanrop for ett styrlage.
 
@@ -657,11 +686,28 @@ def build_actions(
         return actions
 
     # MODE_IDLE_GRID
+    #
+    # 2026-12-08 (Rogers beslut): taket är inte längre avtalstaket 14 000 W utan
+    # effekttariffens tröskel. Skälet är mätt: läget slog PÅ en importspärr
+    # (bit 7 + 43488) men satte samtidigt urladdningsgränsen till 200 W, så
+    # invertern kunde inte hålla taket. Med taket på 14 000 W band det aldrig —
+    # en topp på 3,25 kW gick rakt igenom (4 dec 11–13).
+    #
+    # Inverterns peak shaving reagerar på sekunder; kvartsloopen bara på 15
+    # minuter. Det gör den här raden till det enda skyddet mot en lastspik mitt
+    # i en kvart (mätt 4 dec 11:12: +2 kW på 20 s, batteriet gav 200 W).
+    #
+    # ⚠️ Fällan som måste undvikas (2026-11-25): med tak satt och urladdnings-
+    # gräns 200 W NÄTLADDADE invertern 9,7 kW tre gånger samma dag — den tog
+    # nät för att nå peak_baseline_soc. Laddporten stängs nu i alla icke-
+    # laddande lägen (CHARGE_LIMIT_IDLE_W ovan), vilket är förutsättningen för
+    # att höja gränsen här. Sänk ALDRIG charge_limit i detta läge.
+    cap_w = _idle_grid_cap_w(threshold_kw)
     actions.append(
         _set_switch(
             "peak_shaving",
             True,
-            "spec 7e: work mode Peak shaving, batteriet inaktivt",
+            "spec 7e: work mode Peak shaving, nateffekt",
         )
     )
     actions.append(
@@ -674,23 +720,29 @@ def build_actions(
     actions.append(
         _set_number(
             "discharge_limit_power",
-            DISCHARGE_LIMIT_IDLE_W,
-            f"spec 7e: batteriet inaktivt - {DISCHARGE_LIMIT_IDLE_W} W ar "
-            "lagsta grans som bevisligen biter (0 och 100 W ger fri urladdning)",
+            # Batteriet maste fa ladda ur for att kunna halla taket. Samma
+            # resonemang som i lage c: en grind pa 200 W gor taket till en
+            # dekoration. Laddporten nedan haller natladdningen ute.
+            DISCHARGE_LIMIT_ACTIVE_W,
+            "spec 7e: batteriet maste kunna ladda ur for att halla nattaket "
+            f"({cap_w} W) - 200 W gjorde taket verkningslost",
         )
     )
     actions.append(
         _set_number(
             "peak_baseline_soc",
             100,
-            "spec 7e: peak baseline SOC 100 %",
+            "spec 7e: peak baseline SOC 100 % - maste vara >= SOC, annars "
+            "tas allt fran batteriet",
         )
     )
     actions.append(
         _set_number(
             "peak_max_grid",
-            PEAK_IDLE_GRID_W,
-            f"spec 7e: nattak {PEAK_IDLE_GRID_W} W (avtalstak)",
+            cap_w,
+            f"spec 7e: nattak {cap_w} W (effekttariffens troskel"
+            + (f" {threshold_kw:.2f} kW" if threshold_kw else " - ingen troskel, avtalstaket")
+            + ")",
         )
     )
     return actions

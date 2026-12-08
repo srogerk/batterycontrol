@@ -332,17 +332,57 @@ class ModeIdleGridTest(unittest.TestCase):
     def test_work_mode_is_peak_shaving(self):
         self.assertEqual(value_of(self.a, bc.ENTITY["peak_shaving"]), "on")
 
-    def test_peak_max_grid_is_14kw(self):
+    def test_peak_max_grid_falls_back_to_avtalstak_without_threshold(self):
+        # Utan troskel (helg, utanfor 07-20) ar beteendet oforandrat: 14 kW.
         self.assertEqual(value_of(self.a, bc.ENTITY["peak_max_grid"]), 14000)
+
+    def test_peak_max_grid_is_the_tariff_threshold(self):
+        # 2026-12-08: taket ar tariffens troskel, inte avtalstaket. 14 kW band
+        # aldrig - en topp pa 3,25 kW gick rakt igenom 4 dec 11-13.
+        acts = actions_for(bc.MODE_IDLE_GRID, threshold_kw=1.79)
+        self.assertEqual(value_of(acts, bc.ENTITY["peak_max_grid"]), 1790)
+
+    def test_peak_max_grid_clamps_to_register_range(self):
+        # 43488 tar inte mer an 15 kW, och ett tak under baslasten ar meningslost.
+        self.assertEqual(
+            value_of(actions_for(bc.MODE_IDLE_GRID, threshold_kw=99.0),
+                     bc.ENTITY["peak_max_grid"]),
+            bc.PEAK_GRID_MAX_W,
+        )
+        self.assertEqual(
+            value_of(actions_for(bc.MODE_IDLE_GRID, threshold_kw=0.1),
+                     bc.ENTITY["peak_max_grid"]),
+            bc.IDLE_GRID_MIN_CAP_W,
+        )
 
     def test_peak_baseline_soc_is_100(self):
         self.assertEqual(value_of(self.a, bc.ENTITY["peak_baseline_soc"]), 100)
 
-    def test_discharge_limit_is_idle_floor(self):
+    def test_discharge_limit_allows_holding_the_cap(self):
+        # 2026-12-08: gransen maste sla tillat urladdning, annars ar taket en
+        # dekoration. 200 W var precis det - invertern kunde inte halla nagot
+        # tak, och en spik pa +2 kW gick rakt ut i natet (4 dec 11:12).
+        # Skyddet mot oavsiktlig natladdning (2026-11-25) sitter i stallet i
+        # charge_limit_power, som testsviten redan bevakar separat.
+        self.assertEqual(
+            value_of(self.a, bc.ENTITY["discharge_limit_power"]),
+            bc.DISCHARGE_LIMIT_ACTIVE_W,
+        )
+
+    def test_charge_port_stays_closed_so_cap_cannot_trigger_natloadning(self):
+        # 2026-11-25: med tak satt OCH laddporten oppen natladdade invertern
+        # 9,7 kW tre ganger for att na baseline. Den har kombinationen ar
+        # forutsattningen for att fa hoja urladdningsgransen ovan.
+        self.assertEqual(
+            value_of(self.a, bc.ENTITY["charge_limit_power"]),
+            bc.CHARGE_LIMIT_IDLE_W,
+        )
+
+    def test_unused_discharge_limit_is_idle_floor(self):
         # 0 ar ogiltigt i enheten och ger FRI urladdning (matt 2026-11-25:
         # 3 064 W vid 43131 = 0). 200 W ar lagsta grans som bevisligen biter.
         self.assertEqual(
-            value_of(self.a, bc.ENTITY["discharge_limit_power"]),
+            value_of(actions_for(bc.MODE_IDLE), bc.ENTITY["discharge_limit_power"]),
             bc.DISCHARGE_LIMIT_IDLE_W,
         )
         self.assertNotEqual(bc.DISCHARGE_LIMIT_IDLE_W, 0)
@@ -376,7 +416,10 @@ class BothLimitsClosedTest(unittest.TestCase):
         ladda ur), men ska vara stangd i de inaktiva lagen d och e.
     """
 
-    IDLE_MODES = (bc.MODE_IDLE, bc.MODE_IDLE_GRID)
+    # Lage e ar inte med: dess urladdningsgrans ar MED FLIT oppen sedan
+    # 2026-12-08 (den maste kunna halla det egna nattaket). Laddporten ar
+    # daremot stangd i bada - se test_charge_port_closed_in_all_non_charge_modes.
+    IDLE_MODES = (bc.MODE_IDLE,)
 
     def test_charge_port_closed_in_all_non_charge_modes(self):
         for mode in bc.ALL_MODES:
@@ -392,16 +435,20 @@ class BothLimitsClosedTest(unittest.TestCase):
                 f"{mode} lamnade laddporten pa {v} - natladdning mojlig",
             )
 
-    def test_discharge_limit_closed_in_idle_modes(self):
-        for mode in self.IDLE_MODES:
-            acts = bc.build_actions(
-                mode, charge_kw=0.0, discharge_kw=0.0,
-                grid_import_kw=0.0, voltage=263.5,
-            )
-            self.assertEqual(
-                value_of(acts, bc.ENTITY["discharge_limit_power"]), 200,
-                f"{mode} lamnade urladdningen oppen",
-            )
+    def test_discharge_limit_closed_in_plain_idle_mode(self):
+        # Lage d har inget tak att halla -> batteriet ska vara avstangt.
+        #
+        # Lage e (idle_grid) ar UNDANTAGET sedan 2026-12-08: dar ar
+        # urladdningsgransen oppen med flit, annars kan invertern inte halla
+        # det nattak lage e sjalv satter. Se ModeIdleGridTest.
+        acts = bc.build_actions(
+            bc.MODE_IDLE, charge_kw=0.0, discharge_kw=0.0,
+            grid_import_kw=0.0, voltage=263.5,
+        )
+        self.assertEqual(
+            value_of(acts, bc.ENTITY["discharge_limit_power"]), 200,
+            "idle lamnade urladdningen oppen",
+        )
 
     def test_charge_mode_opens_charge_limit(self):
         acts = bc.build_actions(bc.MODE_CHARGE, charge_kw=4.0, voltage=263.5)
