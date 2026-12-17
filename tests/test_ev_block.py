@@ -154,6 +154,81 @@ class RaceTest(unittest.TestCase):
         self.assertFalse(is_new)
 
 
+class NextNightTest(unittest.TestCase):
+    """Orderflaggan ar en stående onskan, inte ett engangskommando.
+
+    Fixen mot dubbelblocket far inte gora flaggan till engangsbruk: star den
+    kvar pa on ska nasta natt fa ett nytt block. Det var en defekt i den
+    forsta versionen av fixen (2026-12-17) - dar blockerade en levererad natt
+    all framtida laddning.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._orig = ev_block._state_path
+        ev_block._state_path = lambda: os.path.join(self.tmp, "ev_block.json")
+
+    def tearDown(self):
+        ev_block._state_path = self._orig
+
+    def _night(self, day):
+        return quarter_series(dt(22, 0, day=day), 36)  # 22:00 .. 06:45
+
+    def test_next_night_gets_a_new_block_with_order_still_on(self):
+        # Natt 1: 16->17, block 22:30-01:30 som levereras och markeras klar.
+        ev_block.save_booking(ev_block.q_now(dt(22, 30, day=16)),
+                              ev_block.q_now(dt(1, 30)), kw=5.5)
+        b, _ = ev_block.resolve_booking(
+            quarter_series(dt(1, 30), 30),
+            [1.0] * 30, ev_block.q_now(dt(1, 30, 0, 400000)), True)
+        self.assertIsNone(b)
+        self.assertTrue(ev_block.load_booking()["completed"])
+
+        # Natt 2: kvallen 17 dec, ordern fortfarande pa on.
+        ts = self._night(17)
+        p = [1.0] * len(ts)
+        b2, is_new = ev_block.resolve_booking(
+            ts, p, ev_block.q_now(dt(22, 0, day=17)), True)
+        self.assertIsNotNone(b2, "nasta natt ska fa ett nytt block")
+        self.assertTrue(is_new)
+        # Och blocket ska ligga inom natten 17->18, inte 16->17.
+        self.assertEqual(ev_block.night_key(b2["q_start"], TZ),
+                         datetime.date(2026, 12, 17))
+
+    def test_same_night_is_never_rebooked(self):
+        """Karnan i buggfixen: samma natt far aldrig ett andra block."""
+        ev_block.save_booking(ev_block.q_now(dt(22, 30, day=16)),
+                              ev_block.q_now(dt(1, 30)), kw=5.5)
+        ev_block.resolve_booking(quarter_series(dt(1, 30), 30),
+                                 [1.0] * 30,
+                                 ev_block.q_now(dt(1, 30, 0, 400000)), True)
+        # Fortfarande samma natt, klockan 04:00.
+        ts = quarter_series(dt(4, 0), 12)
+        b, is_new = ev_block.resolve_booking(
+            ts, [1.0] * 12, ev_block.q_now(dt(4, 0)), True)
+        self.assertIsNone(b, "samma natt - inget nytt block")
+        self.assertFalse(is_new)
+
+
+class NightKeyTest(unittest.TestCase):
+    """Nattnyckeln maste lagga 22:00-07:00 pa ratt datum."""
+
+    def test_evening_belongs_to_its_own_date(self):
+        self.assertEqual(ev_block.night_key(ev_block.q_now(dt(22, 0, day=16)), TZ),
+                         datetime.date(2026, 12, 16))
+
+    def test_after_midnight_belongs_to_previous_date(self):
+        self.assertEqual(ev_block.night_key(ev_block.q_now(dt(1, 30)), TZ),
+                         datetime.date(2026, 12, 16))
+
+    def test_last_night_quarter_before_seven(self):
+        self.assertEqual(ev_block.night_key(ev_block.q_now(dt(6, 45)), TZ),
+                         datetime.date(2026, 12, 16))
+
+    def test_daytime_has_no_night(self):
+        self.assertIsNone(ev_block.night_key(ev_block.q_now(dt(12, 0)), TZ))
+
+
 class BuildArrayTest(unittest.TestCase):
 
     def test_array_covers_exactly_the_booked_quarters(self):

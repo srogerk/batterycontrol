@@ -253,8 +253,10 @@ def resolve_booking(timestamps, p_in, q_now, order_active, order_id=None):
     Returnerar (booking, is_new) eller (None, False).
 
     Skillnaden mot förut: en bokning som löpt ut men vars order fortfarande är
-    aktiv markeras som `completed` i stället för att ersättas. Nästa natt kräver
-    en ny toggle av orderflaggan.
+    aktiv markeras som `completed` i stället för att ersättas. Samma natt bokas
+    alltså aldrig om — men en SENARE natt får ett nytt block, så länge ordern
+    står kvar på on. Orderflaggan är en stående önskan ("ladda i natt"), inte
+    ett engångskommando.
     """
     current = load_booking()
 
@@ -274,8 +276,14 @@ def resolve_booking(timestamps, p_in, q_now, order_active, order_id=None):
         return None, False
 
     if current is not None and current.get("completed"):
-        # Redan levererad natt och ordern ligger kvar på on. Vänta på toggle.
-        return None, False
+        # Natten är levererad. Frågan är om det är SAMMA natt: då ska inget nytt
+        # bokas (det var hela buggfixen). Är det en senare natt ska ett nytt
+        # block väljas - annars blir orderflaggan engångsbruk och bilen laddar
+        # aldrig mer, trots att flaggan står på on.
+        tz = _tz_of(timestamps)
+        if night_key(current["q_start"], tz) == night_key(q_now, tz):
+            return None, False
+        # Ny natt: fall igenom till nytt val nedan.
 
     # Ingen bokning alls: välj ett nytt block.
     chosen = find_best_block(timestamps, p_in, q_now)
@@ -317,6 +325,32 @@ def build_ev_array(timestamps, booking, q_now):
 def q_to_datetime(q, tz):
     """Kvartstal -> lokal datetime. Används bara för loggning."""
     return datetime.datetime.fromtimestamp(q * 900, tz)
+
+
+def night_key(q, tz):
+    """Vilken NATT tillhör kvartstalet? Returnerar datumet för kvällens start.
+
+    En natt definieras som [D 22:00, D+1 07:00) och får nyckeln D. Behövs för
+    att skilja "natten är levererad" från "en gammal natt är levererad":
+    annars blockerar en avslutad natt all framtida laddning så länge
+    orderflaggan ligger kvar på on.
+
+    Dagtime (07:00-22:00) ger None - då pågår ingen natt.
+    """
+    local = q_to_datetime(q, tz)
+    if local.hour >= WINDOW_START_HOUR:
+        return local.date()
+    if local.hour < WINDOW_END_HOUR:
+        return local.date() - datetime.timedelta(days=1)
+    return None
+
+
+def _tz_of(timestamps):
+    """Horisontens tidszon. Optimizer skickar lokal tid; fallet None -> UTC."""
+    try:
+        return timestamps[0].tzinfo
+    except (IndexError, AttributeError):
+        return datetime.timezone.utc
 
 
 def q_now(now):
