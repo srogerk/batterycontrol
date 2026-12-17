@@ -137,18 +137,20 @@ def optimize_v2(soc_now_kwh: float,
     #
     # ev_booking kan skickas in av anroparen (run_loop) som redan löst bokningen;
     # annars byggs arrayen från ev_booking direkt.
+    #     Allt räknas i kvartstal — se src/ev_block.py.
+    _q_now = ev_block.q_now(ev_now or timestamps[0])
     ev_grid_kw = np.zeros(T)
     if ev_booking is not None:
-        ev_grid_kw = ev_block.build_ev_array(timestamps, ev_booking, ev_now or timestamps[0])
+        ev_grid_kw = ev_block.build_ev_array(timestamps, ev_booking, _q_now)
     elif ev_charge_ordered:
         # Bakåtkompatibel väg: ingen bokning angiven, men order finns.
         # resolve_booking returnerar (booking, is_new) — packa upp, annars får
         # build_ev_array en tuple och kastar TypeError.
         booking, _ = ev_block.resolve_booking(
-            timestamps, p_in, ev_now or timestamps[0], True)
+            timestamps, p_in, _q_now, True)
         if booking is not None:
             ev_grid_kw = ev_block.build_ev_array(
-                timestamps, booking, ev_now or timestamps[0])
+                timestamps, booking, _q_now)
 
     # 3. Förbereda P_eft_prognos och P_tröskel för varje effekttariff-dag
     # Dagar som ingår
@@ -799,19 +801,29 @@ def main():
 
     # 3b. Lös elbilsblocket EN gång och spara det. Fönstret är fast förankrat
     #     i tiden — bara det återstående behovet krymper per kvart.
+    #     All jämförelse sker på KVARTSTAL (se src/ev_block.py). Skälet är mätt:
+    #     2026-12-17 slutade blocket 01:30:00 och körningen kom 01:30:00,4 —
+    #     fyra tiondels sekunder gjorde att natten ansågs slut och ett nytt block
+    #     bokades. Ett heltal kan inte tippa på det sättet.
     ev_booking = None
+    q_now = ev_block.q_now(now)
     if ev_order_active:
         order_id_attr = (ev_order_state.get("attributes") or {}).get("order_id")
         ev_booking, ev_is_new = ev_block.resolve_booking(
-            valid_timestamps, p_in, now, True, order_id=order_id_attr)
+            valid_timestamps, p_in, q_now, True, order_id=order_id_attr)
         if ev_is_new and ev_booking:
             print(f"[ELBIL] Nytt laddblock bokat: "
-                  f"{ev_booking['start']:%Y-%m-%d %H:%M} – {ev_booking['end']:%H:%M} "
+                  f"{ev_block.fmt_block(ev_booking, tz_local)} "
                   f"({ev_booking['kw']} kW)")
         elif ev_booking:
-            rem, elapsed = ev_block.quarters_remaining(ev_booking, now)
-            print(f"[ELBIL] Fast block {ev_booking['start']:%H:%M}–{ev_booking['end']:%H:%M}, "
+            rem, elapsed = ev_block.quarters_remaining(ev_booking, q_now)
+            print(f"[ELBIL] Fast block {ev_block.fmt_block(ev_booking, tz_local)}, "
                   f"{rem} kvartar kvar ({rem*0.25:.2f} h), {elapsed} förbrukade")
+        else:
+            # Ordern ligger kvar på on men natten är redan levererad. Utan denna
+            # gren bokades ett nytt block så fort det gamla tog slut.
+            print("[ELBIL] Ordern ar aktiv men natten ar redan levererad - "
+                  "vantar pa att flaggan togglas av och pa igen")
     else:
         # Order av: glöm gammal bokning så nästa order får ett färskt block.
         ev_block.clear_booking()

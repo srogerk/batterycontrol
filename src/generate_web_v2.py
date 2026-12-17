@@ -62,7 +62,8 @@ def run_v2_and_build_data(ev_ordered=False):
     from src import ev_block
     ev_booking = None
     if ev_ordered:
-        ev_booking, _ = ev_block.resolve_booking(valid_timestamps, p_in, now_local, True)
+        ev_booking, _ = ev_block.resolve_booking(
+            valid_timestamps, p_in, ev_block.q_now(now_local), True)
 
     plan, status, cost, day_eft_prognos = opt2.optimize_v2(
         soc_now_kwh=soc_kwh,
