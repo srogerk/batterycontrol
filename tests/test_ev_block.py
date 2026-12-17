@@ -277,3 +277,42 @@ class OldFormatTest(unittest.TestCase):
         self.assertEqual(b["q_start"], ev_block.q_now(dt(22, 30, day=16)))
         self.assertEqual(b["q_end"], ev_block.q_now(dt(1, 30)))
         self.assertFalse(b["completed"])
+
+
+class NovemberCaseTest(unittest.TestCase):
+    """Buggen hade redan slagit till 26->27 november 2026.
+
+    Driftloggen visade da 'Nytt laddblock bokat: 2026-11-27 03:45 - 06:45'
+    femton minuter efter att 00:30-03:30 tagit slut, och natten gav 27,82 kWh.
+    Det utreddes som en separat foreteelse utan att nagon sag att mekanismen var
+    identisk med 16->17 december. Testet laser fast att bada fallen tackes.
+
+    Tidsstamplarna ar KVARTSJUSTERADE som appen skickar dem - bara `now` bar
+    brakdel. Skickar man braktal i hela serien hamnar find_best_block i fel
+    kvart och repliken ser ut att misslyckas trots att koden ar rätt.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._orig = ev_block._state_path
+        ev_block._state_path = lambda: os.path.join(self.tmp, "ev_block.json")
+
+    def tearDown(self):
+        ev_block._state_path = self._orig
+
+    def test_november_night_is_not_rebooked_at_0330(self):
+        start = datetime.datetime(2026, 11, 27, 0, 30, tzinfo=TZ)
+        end = datetime.datetime(2026, 11, 27, 3, 30, tzinfo=TZ)
+        ev_block.save_booking(ev_block.q_now(start), ev_block.q_now(end), kw=5.5)
+
+        # 03:30-varvet, 0,4 s in i kvarten - da bokades 03:45-06:45 i drift.
+        now = datetime.datetime(2026, 11, 27, 3, 30, 0, 400000, tzinfo=TZ)
+        ts = [now.replace(microsecond=0) + datetime.timedelta(minutes=15 * i)
+              for i in range(16)]
+
+        booking, is_new = ev_block.resolve_booking(
+            ts, [1.0] * 16, ev_block.q_now(now), True)
+
+        self.assertIsNone(booking, "inget nytt block samma natt")
+        self.assertFalse(is_new)
+        self.assertTrue(ev_block.load_booking()["completed"])
