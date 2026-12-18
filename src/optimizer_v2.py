@@ -820,10 +820,31 @@ def main():
             print(f"[ELBIL] Fast block {ev_block.fmt_block(ev_booking, tz_local)}, "
                   f"{rem} kvartar kvar ({rem*0.25:.2f} h), {elapsed} förbrukade")
         else:
-            # Ordern ligger kvar på on men natten är redan levererad. Utan denna
-            # gren bokades ett nytt block så fort det gamla tog slut.
-            print("[ELBIL] Ordern ar aktiv men natten ar redan levererad - "
-                  "vantar pa att flaggan togglas av och pa igen")
+            # Ordern är aktiv men resolve_booking valde inget block. Det finns
+            # TVÅ helt olika skäl, och loggen måste skilja dem åt — samma text
+            # för båda kostade en felsökning 2026-12-18:
+            #
+            #   a) förra natten är levererad och det är fortfarande samma natt
+            #      (buggfixen: ingen ombokning),
+            #   b) prishorisonten når inte nattfönstret, så det FINNS inget block
+            #      att välja. Morgondagens Nordpool-priser publiceras ~13:00, så
+            #      före dess slutar horisonten vid 23:45 idag och fönstret
+            #      22:00-07:00 ryms inte. Blocket bokas alltså först efter 13.
+            #      Det är sedan länge normalt, inte ett fel.
+            #
+            # Flaggan är en STÅENDE önskan, inte ett engångskommando: en senare
+            # natt faller igenom till ett nytt blockval av sig självt. Skriv
+            # inte "toggla flaggan" här — det var sant i 0.10.10 och är fel
+            # sedan 0.10.11 (se night_key() i src/ev_block.py).
+            _b = ev_block.load_booking()
+            _har = valid_timestamps[-1].strftime("%H:%M") if valid_timestamps else "?"
+            if _b is not None and _b.get("completed"):
+                print(f"[ELBIL] Forra natten ar levererad - inget nytt block. "
+                      f"Horisonten racker till {_har}.")
+            else:
+                print(f"[ELBIL] Inget laddblock kunde valjas - horisonten racker "
+                      f"bara till {_har}, nattfonstret 22-07 ryms inte. "
+                      f"Blocket bokas nar morgondagens priser kommer (~13).")
     else:
         # Order av: glöm gammal bokning så nästa order får ett färskt block.
         ev_block.clear_booking()
