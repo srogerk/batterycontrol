@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.10.13 — 2026-12-24
+
+### Rättat: julafton och nyårsafton räknades som tariffdagar
+
+Göteborg Energis prislista för valbar tidsindelad elnätsavgift, fotnoten under
+pristabellen, säger:
+
+> `**Helgdagar: lördag, söndag, julafton och nyårsafton.`
+
+Koden konsulterade bara `holidays.Sweden`, som följer **lagen** om allmänna
+helgdagar — där är julafton och nyårsafton inte helgdagar. När de infaller på en
+vardag blev `is_effekttariff_day` därför `True`. 2026-12-24 är en torsdag, så
+julafton behandlades som en vanlig tariffdag.
+
+**Felet gick inte i säker riktning.** `peak_tracker` skriver dagens högsta timme
+till `daily_peaks`, och P1/P2/P3 härleds ur dygnstopparna. En topp på en
+avgiftsfri dag blev alltså kvar som månadstopp och höll `p_thresh` hög på de
+riktiga tariffdagarna — regulatorn kunde tillåta en verklig topp upp mot
+fantomnivån. Upptäckt i drift 2026-12-24: en elbilsladdning på julafton hade
+skrivit in ~9,4 kW som dagens topp och höjt P-medlet från 4,78 till 6,56 kW,
+dvs **+240 kr/månad** för en dag som inte debiteras.
+
+**Åtgärd:** `GE_EXTRA_HELG = frozenset({(12, 24), (12, 31)})` i `optimizer.py`,
+och ett villkor i `is_effekttariff_day`. Datumet jämförs som `(månad, dag)`, så
+regeln gäller alla år utan att listan behöver byggas om. Midsommarafton lades
+**inte** till: GE:s fotnot nämner den inte, och den infaller utanför
+tariffperioden (1/11–31/3).
+
+**Tester:** `tests/test_optimizer_tariff.py` (14 st) låser beteendet — att
+aftnarna är avgiftsfria oavsett veckodag och timme, att dagarna före och efter
+fortsätter vara tariffdagar, och att lagens helgdagar fortfarande fungerar.
+
+⚠️ Kvarstår: `SE_HOLIDAYS` hårdkodar `years=[2026, 2027]` och slutar känna igen
+lagens helgdagar efter 2027. Separat åtgärd.
+
 ## 0.8.1 — 2026-11-25
 
 ### Rättat: ~10 kW nätladdning i läge e (larm 2026-11-25)

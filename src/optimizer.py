@@ -19,16 +19,45 @@ import numpy as np
 
 SE_HOLIDAYS = holidays.Sweden(years=[2026, 2027])
 
+# Aftnar som nätbolaget räknar som helgdag men lagen inte gör.
+#
+# VARFÖR DENNA LISTA BEHÖVS: holidays.Sweden följer lagen om allmänna
+# helgdagar, där julafton och nyårsafton INTE är helgdagar. Göteborg Energis
+# tariff gör en vidare definition. Källa: GE:s prislista för valbar
+# tidsindelad elnätsavgift, fotnoten under pristabellen —
+#     "**Helgdagar: lördag, söndag, julafton och nyårsafton."
+# Fotnoten skiljer dessutom ut "***Röda dagar: ... juldagen och annandag jul",
+# men båda grupperna ger 0 kr/kW, så för tariffen räcker det att veta att
+# dagen inte är högpris.
+#
+# ATT LITA PÅ BIBLIOTEKET RÄCKER INTE: felet går inte i säker riktning.
+# peak_tracker skriver dagens högsta timme till daily_peaks, och P1/P2/P3
+# härleds ur dygnstopparna. En fantomtopp på en avgiftsfri dag blir alltså
+# kvar som månadstopp och håller p_thresh hög på de riktiga tariffdagarna.
+# Upptäckt 2026-12-24 (julafton, torsdag): koden ansåg dagen vara tariffdag
+# och hade räknat in timmarna sedan kl 07:00.
+#
+# Midsommarafton står INTE med: GE:s fotnot nämner bara julafton och
+# nyårsafton, och den infaller dessutom utanför tariffperioden (1/11-31/3).
+# Lägg inte till den utan att ha läst GE:s prislista för aktuellt år.
+GE_EXTRA_HELG = frozenset({(12, 24), (12, 31)})
+
+
 def is_effekttariff_day(dt: datetime.datetime) -> bool:
     """
     Göteborg Energi Tidsindelad elnätsavgift:
     Effektavgift högpris (135 kr/kW) gäller endast 1 nov - 31 mars, helgfria vardagar 07:00-20:00.
     Övrig tid (april-oktober, helger, röda dagar) har 0 kr/kW i effektavgift.
+
+    Helgdagsdefinitionen är nätbolagets, inte lagens: julafton och nyårsafton
+    räknas som helgdagar (se GE_EXTRA_HELG) även när de infaller på en vardag.
     """
     d = dt.date()
     if d.month not in [11, 12, 1, 2, 3]:
         return False
     if dt.weekday() >= 5 or d in SE_HOLIDAYS:
+        return False
+    if (d.month, d.day) in GE_EXTRA_HELG:
         return False
     return True
 
