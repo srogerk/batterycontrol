@@ -16,3 +16,6 @@ web/peak_state.json
 
 # Backuper vid kodandringar
 *.bak-*
+
+# Stora referensdokument (Rogers uppladdningar) - hor inte i git
+*.pdf
