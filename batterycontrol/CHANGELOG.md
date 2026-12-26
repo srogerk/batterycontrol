@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.10.14 — 2026-12-26
+
+### Dokumenterat: `v_term` är horisontens sista kvart, inte ett förväntat nattpris
+
+**Ingen beteendeändring.** Kommentaren ovanför `v_term` i `optimizer_v2.py` sade
+att värdet var *"det förväntade nattpriset vid/efter horisonten"*. Det är sant
+före kl 13 och **fel** efter: `build_price_vector` klipper horisonten till kända
+Nordpool-priser, så före ~13:00 (då morgondagens priser publiceras) slutar
+horisonten vid 23:45 **idag** — efter 13:00 vid 23:45 **imorgon**. `v_term` gör
+alltså ett språng mitt på dagen, från dagens sista pris till morgondagens sista
+pris. Det är ett administrativt snitt i prisdatafilen, inte en parameter som
+rör sig med marknaden.
+
+Kommentaren säger nu detta, plus varför beteendet är medvetet valt.
+
+**Bakgrund (2026-12-26).** Roger: *"Betydelsen av `v_term` är väl 'värdet av
+1 kWh' vid planens slut. Ersättningsvärdet är priset i 2 kvartar vid horisonten
+(2 kvartar kan ladda/ladda ur helt). Så `v_term` är `p[horisonten]`, det är det
+modell-mässigt riktiga."* — Formeln är riktig och står kvar. Beslut **väg 1**:
+behåll beteendet, rätta dokumentationen.
+
+**Mätning samma dag, fyra `v_term`-policyer över två dygn med rullande
+omlösning** (endast `q0` verkställs, nästa kvart löses om från scratch):
+
+| `v_term` | kostnad | SOC dygn 1 | slut-SOC |
+|---|---|---|---|
+| `p_in[-1]` (nuvarande) | 48,50 kr | 14,41 kWh | 13,34 kWh |
+| `0.0` | 41,75 kr | 14,41 kWh | 3,75 kWh |
+| `medelpris` | 56,20 kr | **17,41 kWh** | 23,06 kWh |
+| `min pris` | 48,50 kr | 14,41 kWh | 13,34 kWh |
+
+Två observationer som är värda att behålla:
+
+1. **`min(pris)` var bitvis identisk med nuvarande** — inte för att policyn är
+   bra, men för att horisontens sista kvart råkade vara horisontens billigaste
+   denna dag. En annan dag är den den dyraste. Det illustrerar hela poängen med
+   den nya kommentaren.
+2. **`medelpris` bär 3 kWh mer lagrat över ett helt dygn** — skillnaden är inte
+   en transient som självjusterar bort. Men `v_term` fungerar som en
+   **nivåknapp för hur mycket energi planen vill bära**, inte som en
+   prissignal. Och **kassan mäter flöde, inte lager**: de extra 7,70 kr köpte
+   9,72 kWh lager (0,79 kr/kWh), vilket inte är en förlust givet att priserna i
+   horisonten låg 0,55–1,12 kr/kWh. Två dygn kan därför **inte** avgöra frågan.
+   Det kräver 7+ dygn, som i `[[vterm-rullande-kedja-sju-dygn-2026-12-03]]` —
+   och där försvann skillnaden.
+
+⚠️ En enskild dags körning bevisar ingenting; en slut-SOC är bara meningsfull i
+en sammanhängande kedja. Det var den fällan som skapade "klippan" i december.
+
 ## 0.10.13 — 2026-12-24
 
 ### Rättat: julafton och nyårsafton räknades som tariffdagar

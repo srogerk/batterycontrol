@@ -304,10 +304,28 @@ def optimize_v2(soc_now_kwh: float,
     hour_to_slack = {h: i for i, h in enumerate(hour_map.keys())}
 
     c = np.zeros(total_vars)
-    # Terminalvärde för batteriets kvarvarande energi vid horisontens slut:
-    # Värderas till det förväntade nattpriset vid/efter horisonten (sista kända kvartens elpris),
-    # snarare än dygnsmedelvärdet. Detta förhindrar att optimeraren sparar batterienergi mot dyr
-    # dagel eller panikladdar till 100% före midnatt.
+    # Terminalvärde för batteriets kvarvarande energi vid horisontens slut.
+    #
+    # Det är priset i horisontens SISTA KVART — inte ett förväntat nattpris och inte
+    # ett dygnsmedelvärde (det senare var beteendet före 0.5.1 och gjorde att
+    # optimeraren sparade energi mot dyra dagpriser eller panikladdade till 100 %).
+    #
+    # Modellmässigt är det korrekt: 1 kWh kvar i batteriet vid horisontens slut är
+    # värd vad den kvarten kostar, inte vad hela dagen i genomsnitt kostar.
+    #
+    # ⚠️ MEN horisontens slut styrs av DATATILLGÄNGLIGHET, inte av modellen.
+    # `build_price_vector` klipper till kända Nordpool-priser: före ~13:00 (då
+    # morgondagens priser publiceras) slutar horisonten vid 23:45 IDAG, efter 13:00
+    # vid 23:45 IMORGON. Alltså gör `v_term` ett språng mitt på dagen, från dagens
+    # sista pris till morgondagens sista pris — det är ett administrativt snitt i
+    # prisdatafilen, inte en parameter som rör sig med marknaden.
+    #
+    # Konsekvens att känna till: på en dag då horisontens sista kvart råkar vara
+    # dagens billigaste blir `v_term = min(p_in)`; en annan dag är den den dyraste.
+    # Beteendet är MEDVETET valt (Roger 2026-12-03, bekräftat 2026-12-26 "väg 1"):
+    # enklare och mer robust än att härleda ett "rätt" terminalvärde. Ändra det
+    # inte utan att först mäta mot en rullande kedja över minst sju dygn — en
+    # enskild dags körning bevisar ingenting (se CHANGELOG 0.10.14).
     v_term = float(p_in[-1])
 
     # Kostnader per variabel
