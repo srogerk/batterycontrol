@@ -10,12 +10,16 @@ används bara av inverterns egen peak-shaving i realtid, när det faktiska
 behovet blir större än det planerade.
 
   * Vid tariffönstrets ingång (07:00) ska det finnas `BUFFER_KWH` i reserv.
-  * Reserven trappas ned linjärt till `BUFFER_END_KWH` vid 19:00, så att
-    4/12 = 1/3 kWh frigörs per timme till LP:n. Det som frigörs är planerbar
+  * Reserven trappas ned linjärt till `BUFFER_END_KWH` vid 20:00, så att
+    3/13 = 0,23 kWh frigörs per timme till LP:n. Det som frigörs är planerbar
     energi; resten är skyddad.
   * Reserven storlek läses vid fönstrets INGÅNG ur faktisk SOC. Höjer man
     start-SOC:n blir reserven större, men den kan aldrig överstiga vad
     batteriet faktiskt innehåller utöver SOC_MIN.
+  * Reserven kostar bara på TARIFFDAGAR. Lördag/söndag/helgdag kan ingen
+    effekttopp slås, så där är behovet 0 — mätt 2026-12-27: 24-27 dec var
+    helg och bufferten kostade ~25 kr/mån för noll nytta. Kontrollen sker
+    per kvart, så en horisont som spänner över midnatt hanterar båda dygnen.
 
 VARFÖR ETT GOLV OCH INTE EN VARIABEL
 ------------------------------------
@@ -48,11 +52,15 @@ med ett hårt oklamrat golv).
 import datetime
 
 # Standardvärden. Överstyrs av input_number.buffer_kwh / buffer_end_kwh.
-DEFAULT_BUFFER_KWH = 5.0      # reserv vid fönstrets ingång
-DEFAULT_BUFFER_END_KWH = 1.0  # reserv kvar vid fönstrets slut (19:00)
+# 4,0 kWh: värsta uppmätta dagen (22 dec) krävde 3,25 kWh, så 4,0 ger 23 %
+# marginal till 19 kr/mån i stället för 25 kr/mån för 5,0 (mätt 2026-12-27).
+DEFAULT_BUFFER_KWH = 4.0      # reserv vid fönstrets ingång
+DEFAULT_BUFFER_END_KWH = 1.0  # reserv kvar vid fönstrets slut (20:00)
 
 WINDOW_START_HOUR = 7
-WINDOW_END_HOUR = 19
+# Effektfönstret stänger 20:00, inte 19:00 (mätt 2026-12-27). Med 19:00
+# tömdes skölden en timme för tidigt — precis den timme kvällslasten toppar.
+WINDOW_END_HOUR = 20
 
 # Fysisk laddningsförmåga per kvart, används bara för klamringen.
 MAX_CHARGE_KW = 10.0
@@ -61,14 +69,19 @@ MAX_KWH_PER_QUARTER = MAX_CHARGE_KW * 0.25 * ETA_CHG   # 2.375 kWh
 
 
 def buffer_target_kwh(hour_float, buffer_kwh=DEFAULT_BUFFER_KWH,
-                      end_kwh=DEFAULT_BUFFER_END_KWH):
+                      end_kwh=DEFAULT_BUFFER_END_KWH, tariff_day=True):
     """Reservens målvärde (kWh ÖVER SOC_MIN) vid en given timme.
 
     Före fönstret: hela reserven (LP:n får ladda upp till den).
     Inne i fönstret: linjär trappa från `buffer_kwh` till `end_kwh`.
-    Efter fönstret: 0 — reserven är släppt, den skyddar ingenting längre
-    (effekttoppen kan inte längre slås efter 20:00).
+    Efter fönstret: `end_kwh` — reserven är släppt, den skyddar ingenting
+    längre (effekttoppen kan inte längre slås efter stängningen).
+
+    `tariff_day=False` ger 0 överallt: ingen topp kan slås, alltså behövs
+    ingen reserv, och varje kWh som hålls tillbaka är ren förlust.
     """
+    if not tariff_day:
+        return 0.0
     if hour_float < WINDOW_START_HOUR:
         return buffer_kwh
     if hour_float >= WINDOW_END_HOUR:
@@ -86,12 +99,18 @@ def soc_floor_series(timestamps, soc_now_kwh, soc_min_kwh,
     Returnerar en lista med samma längd som `timestamps`. Värden under
     `soc_min_kwh` förekommer aldrig. Utanför tariffönstret är golvet
     `soc_min_kwh` — bufferten ska inte kosta något på natten, och efter
-    19:00 ska LP:n få disponera allt som blev kvar.
+    stängningen ska LP:n få disponera allt som blev kvar.
+
+    Tariffdag avgörs PER KVART, så en horisont som spänner över midnatt
+    (söndag kväll -> måndag morgon) skyddar måndagen men inte söndagen.
     """
+    from src.optimizer import is_effekttariff_day
+
     floors = []
     for k, ts in enumerate(timestamps):
         hf = ts.hour + ts.minute / 60.0
-        want = buffer_target_kwh(hf, buffer_kwh, end_kwh)
+        is_tariff = is_effekttariff_day(ts)
+        want = buffer_target_kwh(hf, buffer_kwh, end_kwh, tariff_day=is_tariff)
         # Klamra mot vad batteriet fysiskt hunnit ladda sedan horisontens start.
         reachable = soc_now_kwh + MAX_KWH_PER_QUARTER * (k + 1) - soc_min_kwh
         floors.append(soc_min_kwh + max(0.0, min(want, reachable)))

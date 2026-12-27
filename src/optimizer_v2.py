@@ -944,21 +944,34 @@ def main():
     #     Reserven ligger UNDER den planerade urladdningen: LP:n får inte
     #     planera uttag ur den, bara inverterns peak-shaving får använda den
     #     i realtid. Storleken läses vid fönstrets INGÅNG och trappas ned
-    #     linjärt till buffer_end_kwh vid 19:00, så att resten frigörs
+    #     linjärt till buffer_end_kwh vid 20:00, så att resten frigörs
     #     successivt till LP:n. Se src/buffer.py för varför golvet måste vara
     #     absolut per klockslag och klamrat mot laddförmåga (båda mätta).
+    #
+    #     Reserven kostar bara på tariffdagar: ingen topp kan slås på
+    #     helgen, så där är behovet 0 och varje kWh som hålls tillbaka är
+    #     ren förlust (mätt: 24-27 dec 2026 gav ~25 kr/mån för noll nytta).
     buffer_kwh = _read_float(client, "input_number.buffer_kwh",
                              buffer_mod.DEFAULT_BUFFER_KWH)
     buffer_end_kwh = _read_float(client, "input_number.buffer_end_kwh",
                                  buffer_mod.DEFAULT_BUFFER_END_KWH)
     soc_floor = buffer_mod.soc_floor_series(
         valid_timestamps, soc_kwh, SOC_MIN_KWH, buffer_kwh, buffer_end_kwh)
-    avail = buffer_mod.buffer_available_kwh(soc_kwh, SOC_MIN_KWH, buffer_kwh)
-    print(f"[BUFFERT] behov {buffer_kwh:.2f} kWh vid "
-          f"{buffer_mod.WINDOW_START_HOUR:02d}:00 -> {buffer_end_kwh:.2f} kWh vid "
-          f"{buffer_mod.WINDOW_END_HOUR:02d}:00, tillgangligt nu {avail:.2f} kWh "
-          f"(SOC {soc_pct:.1f}%), golv i fonstret "
-          f"{max(soc_floor):.2f} kWh ({(max(soc_floor)/NOMINAL_CAPACITY_KWH*100):.1f}%)")
+    # Hur mycket reserv golvet faktiskt kräver — 0 på helgen, och kapat till
+    # vad batteriet hinner ladda. `avail` mäter vad som finns att skydda NU.
+    floor_demand = max(soc_floor) - SOC_MIN_KWH
+    avail = min(buffer_mod.buffer_available_kwh(soc_kwh, SOC_MIN_KWH, buffer_kwh),
+                floor_demand if floor_demand > 0 else 0.0)
+    if floor_demand < 0.005:
+        print(f"[BUFFERT] ingen buffert i fonstret - "
+              f"{'helgdag/utanfor tariffsasong' if not is_effekttariff_day(now_local) else 'inget behov'}"
+              f", golv = SOC_MIN ({SOC_MIN_KWH:.2f} kWh)")
+    else:
+        print(f"[BUFFERT] behov {floor_demand:.2f} kWh vid "
+              f"{buffer_mod.WINDOW_START_HOUR:02d}:00 -> {buffer_end_kwh:.2f} kWh vid "
+              f"{buffer_mod.WINDOW_END_HOUR:02d}:00, tillgangligt nu {avail:.2f} kWh "
+              f"(SOC {soc_pct:.1f}%), golv i fonstret "
+              f"{max(soc_floor):.2f} kWh ({(max(soc_floor)/NOMINAL_CAPACITY_KWH*100):.1f}%)")
 
     plan, status, obj_val, day_eft = optimize_v2(
         soc_now_kwh=soc_kwh,
@@ -1048,7 +1061,10 @@ def main():
             # existera, oavsett onskad storlek.
             # `soc_floor_kw` ar det golv LP:n faktiskt fick, sa att
             # styrningen och uppfoljningen kan se vad planeringen gick pa.
-            "buffer_kwh": round(buffer_kwh, 2),
+            # Det FAKTISKA behovet, inte input_number-vardet: pa helgen ar
+            # det 0 aven om ratten står pa 4,0. Sensorlasaren ska se
+            # sanningen for denna horisont, inte en installning.
+            "buffer_kwh": round(floor_demand, 2),
             "buffer_end_kwh": round(buffer_end_kwh, 2),
             "buffer_available_kwh": round(avail, 2),
             "soc_floor_kwh": round(max(soc_floor), 2) if soc_floor else None,

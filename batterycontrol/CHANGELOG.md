@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.11.1 — 2026-12-27
+
+### Bufferten: rätt storlek, rätt slutklockslag, ingen helgkostnad
+
+Tre mätta korrigeringar av 0.11.0. Alla bygger på samma insikt: **reserven
+kostar vad den tvingar LP:n att avstå, inte vad den heter i inställningen.**
+
+**1. Fönstret stänger 20:00, inte 19:00.**
+`WINDOW_END_HOUR` var 19. Effektfönstret i tariffen är 07–20, så trappan
+tömde skölden **en timme för tidigt** — precis den timme kvällslasten toppar.
+Mätt 2026-12-27: reserven vid 19:00 var 1,2 kWh när behovet fanns kvar.
+
+**2. Default 4,0 kWh i stället för 5,0.**
+Värsta uppmätta dygnet i veckan 20–27 dec krävde **3,25 kWh** (22 dec; 21 dec
+2,04, 23 dec 2,83). Med 5,0 betalade vi 25 kr/mån; med 4,0 är marginalen 23 %
+till **19 kr/mån**. Mätt mot morgondagens horisont: varje garanterad kWh kostar
+~0,15 kr/dygn.
+
+**3. Ingen buffert utanför tariffdagar.**
+`buffer_target_kwh()` tar `tariff_day`, och `soc_floor_series()` avgör det
+**per kvart** via `is_effekttariff_day(ts)`. På lördag/söndag/helgdag kan ingen
+effekttopp slås, så behovet är 0 och varje kWh som hålls tillbaka är ren
+förlust. Mätt: 24–27 dec 2026 var jul/helg och bufferten kostade ~25 kr/mån
+för noll nytta — 5/7 av dagarna. En horisont som spänner över midnatt
+(söndag kväll → måndag morgon) skyddar måndagen men inte söndagen.
+
+### Diagnostiken säger sanningen
+
+`[BUFFERT]`-raden skrev förut alltid ut inställningens värde, även på helgen.
+Nu skriver den **det faktiska behovet** för horisonten, och på helgdag:
+
+```
+[BUFFERT] ingen buffert i fonstret - helgdag/utanfor tariffsasong, golv = SOC_MIN (3.75 kWh)
+```
+
+`sensor.batterycontrol_plan_now` fick samma rättelse: `buffer_kwh` är det
+**faktiska** behovet, inte `input_number`-värdet. `buffer_available_kwh` är nu
+också kapat till behovet — förut kunde det visa 5,0 kWh reserv när behovet
+bara var 4,0.
+
+### Verifierat
+
+| fall | före (0.11.0) | efter (0.11.1) |
+|---|---|---|
+| start 16 %, horisont 19:30 | köper 5,02 kWh, import 45,53 kr | **köper 3,94 kWh, import 45,75 kr** |
+| söndag 19:30–23:45 | golv 4,0 kWh över SOC_MIN | **0,0 kWh golv** |
+| måndag 07:00 | — | **4,0 kWh golv**, sedan trappa 0,231 kWh/h |
+
+Tester: `tests/test_buffer.py` **33** (var 28), varav 5 nya i `TestTariffdag`.
+Hela sviten **213 tester grön**.
+
+⚠️ **Kvar att lösa (ej i denna release):** ett *energigolv* tvingar LP:n att
+köpa el när batteriet börjar lågt — mätt 4,91 kWh vid 16 % SOC. Det är
+avsiktligt: ekonomin fyller aldrig reserven själv, eftersom nattpriset 0,620
+ligger över inköps-break-even 0,532 kr (`v_term` 0,718). Utan ett golv som
+kräver påfyllning existerar bufferten inte alls. Rogers kapacitetsgolv (klamra
+även mot `soc_start`) mättes som alternativ och förkastades: det gav 17,7 %
+mot 16,7 % utan buffert, alltså ingen reserv.
+
 ## 0.11.0 — 2026-12-27
 
 ### Buffert under effektklumpen
