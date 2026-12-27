@@ -1,5 +1,92 @@
 # Changelog
 
+## 0.11.0 — 2026-12-27
+
+### Buffert under effektklumpen
+
+Batteriet får en **reserv som ligger under den planerade urladdningen**. LP:n
+får inte planera uttag ur den — bara inverterns egen peak-shaving får använda
+den, i realtid, när det faktiska behovet blir större än det planerade.
+
+**Spec (Roger 2026-12-27):**
+- Reserven är `input_number.batterycontrol_buffer_kwh` (default 5,0) vid
+  fönstrets **ingång 07:00**.
+- Den trappas ned linjärt till `input_number.batterycontrol_buffer_end_kwh`
+  (default 1,0) vid **19:00**, så att 4 kWh frigörs över 12 h = **1/3 kWh/h**.
+  Det som frigörs är planerbar energi; resten är skyddad.
+- **Inget ska skydda bufferten i hårdvaran.** `backup_soc` förblir 15 — sätter
+  man den till buffertgolvet dör peak-shaving-skyddet.
+- En orderflagga-liknande latens finns inte: reserven är ett *behov* som LP:n
+  köper in till billigaste pris, precis som el till huslasten.
+
+**Varför ett golv och inte en variabel.** Tre formuleringar mätta 2026-12-27
+mot dagens faktiska indata (122 kvartar):
+
+| Formulering | Urladdning | Slutsats |
+|---|---|---|
+| Utan buffert | 5,00 kWh | — |
+| Fast golv B=5 | 0,39 kWh | binder hårt |
+| Trappande, LP:n får dyka till halva | 5,00 kWh | **förbrukas** — LP:n ser den frigjorda energin som planerbar |
+| Trappa som golv per klockslag | 3,75 kWh | **binder lagom** |
+
+En trappa som LP:n får "återhämta" inom timmen fungerar alltså inte som
+restriktion. Bara ett golv som ligger fast under varje timme binder.
+
+**Golvet är absolut per klockslag, inte indexerat.** En horisont som börjar
+12:00 måste kräva 3,33 kWh, inte 5,0. En indexerad trappa ger ingen
+återhämtning alls när horisonten börjar inne i fönstret (mätt).
+
+**Klamringen gäller laddförmåga, inte aktuell SOC.** Två fällor mätta:
+- Klamrat mot `soc_now` varje kvart ⇒ bufferten dör (SOC på golvet gav alla
+  B-värden 0,39 kWh urladdning).
+- Oklamrat hårt golv ⇒ LP:n **olöslig** (HiGHS Status 8) när batteriet står
+  under golvet vid horisontens start.
+
+Rätt: `golv(t) = SOC_MIN + min(b(h_t), SOC + 2,375·kvartar − SOC_MIN)`.
+Då fungerar både skyddet och återhämtningen — mätt från 12:00 med decimerat
+batteri landar alla fall på 5,00 kWh vid 19:00.
+
+**Krockar inte med timmen-styrningen.** Bufferten kräver 0,33 kWh/h = 330 W
+mot `p_thresh` 4,04 kW. Mätt med huslast 3,9 kW (strax under taket) och
+B = 0/5/8: max timmedel 3,90 kW i alla fall, **noll timmar över tak**.
+
+**Mätt mot veckan 21-23 dec (tre tariffdagar, 54 614 lastpunkter):**
+enda importtimmen över taket var 23 dec 08:00 (5,76 kW mot 3,81) — och då var
+batteriet **tomt** (14 % SOC = 0,0 kWh över golv). 22 dec 15:00 gick 3,01 kW
+över taket men hölls av peak-shaving eftersom SOC var 45 %. Prognosfelet var
+−0,33 kW i medel (överskattar), 8 % underskattningar > 0,5 kW. Det
+"ouppskattade behovet" var alltså inte ett prognosproblem utan ett
+batteriproblem — vilket är precis vad bufferten löser.
+
+### Ny sensor: `sensor.batterycontrol_buffer_used`
+
+Följer upp hur mycket peak-shavingen faktiskt tog ur reserven:
+
+    per kvart:  max(0, faktisk_urladdning_kw − planerad_urladdning_kw) · 0,25
+
+Det som LP:n själv planerade räknas **inte** (planerad drift), och det som
+släpptes till LP:n via trappan räknas inte heller — det ligger redan i den
+planerade urladdningen. Attribut: `used_today_kwh`, `quarter_kwh`,
+`last_excess_kw`, `max_quarter_kw`, `quarters_with_use`,
+`buffer_available_kwh`, `soc_floor_kwh`. Nollställs vid dygnsskifte.
+
+**Känd begränsning:** mätningen jämför ett ögonblicksvärde vid kvartens
+körning med planens kvartsmedel. En spik som passerar mellan två körningar
+fångas bara om den pågår vid mättillfället.
+
+### Nya entiteter
+
+`input_number.batterycontrol_buffer_kwh` (0-15, steg 0,5, default 5,0) ·
+`input_number.batterycontrol_buffer_end_kwh` (0-10, steg 0,5, default 1,0) ·
+`sensor.batterycontrol_buffer_used`.
+
+### Filer
+
+`src/buffer.py` (ny) · `src/buffer_tracker.py` (ny) · `tests/test_buffer.py`
+(28 tester) · `src/optimizer_v2.py` (`soc_floor`-parameter, läsning av
+`input_number`, `[BUFFERT]`-logg) · `src/run_loop.py` (publicering av
+`buffer_used`).
+
 ## 0.10.14 — 2026-12-26
 
 ### Dokumenterat: `v_term` är horisontens sista kvart, inte ett förväntat nattpris

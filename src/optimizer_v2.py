@@ -32,7 +32,18 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.optimizer import (HAPriceAndStateClient, build_price_vector,
                            is_effekttariff_day, get_p_dag_floor_kw)
 from src import ev_block
+from src import buffer as buffer_mod
 import src.peak_tracker as peak_tracker
+
+
+def _read_float(client, entity_id, default):
+    """Läs en numerisk HA-entitet med fallback. Aldrig fatal — en saknad
+    helper ska inte stoppa kvartsloopen, bara ge standardvärdet."""
+    try:
+        st = client.get_state(entity_id)
+        return float(st.get("state", default)) if st else default
+    except (TypeError, ValueError, AttributeError):
+        return default
 from src import rescue_hour as rescue_hour_mod
 from src import batterycontrol_view as view_module
 from src import battery_control as bc
@@ -99,7 +110,8 @@ def optimize_v2(soc_now_kwh: float,
                  ev_now: datetime.datetime = None,
                  prev_charge_kw: float = 0.0,
                  hour_used_kwh: float = None,
-                 hour_threshold_kw: float = None):
+                 hour_threshold_kw: float = None,
+                 soc_floor=None):
     """
     Kör QP/HiGHS optimering enligt Specifikation 2026-11.
 
@@ -114,6 +126,11 @@ def optimize_v2(soc_now_kwh: float,
     före detta plats. Innevarande timme hanteras nu enbart av rad 7, som har
     slackvariabel (P_peak_excess) och därmed är en prissättning, inte ett hårt
     tak. Se GOM §4.7, som behöver skrivas om.
+
+    soc_floor: golv per kvart (kWh) som ersätter SOC_MIN i SOC-villkoret.
+    Används av bufferten (src/buffer.py, Rogers spec 2026-12-27) så att LP:n
+    inte får planera uttag ur reserven. None = nuvarande beteende (SOC_MIN
+    gäller alla kvartar). Längden måste vara T.
     """
     T = len(timestamps)
     if T == 0:
@@ -505,9 +522,14 @@ def optimize_v2(soc_now_kwh: float,
         A_ub.append(row_upper)
         b_ub.append(SOC_MAX_KWH - soc_now_kwh)
 
-        # SOC(k) >= SOC_MIN_KWH
+        # SOC(k) >= golv(k-1). Utan buffert är golvet SOC_MIN_KWH för alla
+        # kvartar (oförändrat beteende). Med buffert höjs golvet i tariff-
+        # fönstret så att LP:n inte får planera uttag ur reserven.
+        floor_k = SOC_MIN_KWH
+        if soc_floor is not None and (k - 1) < len(soc_floor):
+            floor_k = max(SOC_MIN_KWH, float(soc_floor[k - 1]))
         A_ub.append(row_lower)
-        b_ub.append(soc_now_kwh - SOC_MIN_KWH)
+        b_ub.append(soc_now_kwh - floor_k)
 
     # 6. Max timmedeleffekt nät: Högst 13.5 kW över varje klocktimme
     # Timmedeleffekt = sum_{q in timme} (E_grid_load + sum(E_grid_batt) + E_ev_grid) <= 13.5 kWh
@@ -918,6 +940,26 @@ def main():
     print(f"Startar v2 HiGHS LP-optimering: SOC={soc_pct:.1f}% ({soc_kwh:.2f} kWh), horisont T={T} kvartar ({T/4:.2f} h).")
     t0 = time.time()
 
+    # 4b. Buffert under effektklumpen (Rogers spec 2026-12-27).
+    #     Reserven ligger UNDER den planerade urladdningen: LP:n får inte
+    #     planera uttag ur den, bara inverterns peak-shaving får använda den
+    #     i realtid. Storleken läses vid fönstrets INGÅNG och trappas ned
+    #     linjärt till buffer_end_kwh vid 19:00, så att resten frigörs
+    #     successivt till LP:n. Se src/buffer.py för varför golvet måste vara
+    #     absolut per klockslag och klamrat mot laddförmåga (båda mätta).
+    buffer_kwh = _read_float(client, "input_number.buffer_kwh",
+                             buffer_mod.DEFAULT_BUFFER_KWH)
+    buffer_end_kwh = _read_float(client, "input_number.buffer_end_kwh",
+                                 buffer_mod.DEFAULT_BUFFER_END_KWH)
+    soc_floor = buffer_mod.soc_floor_series(
+        valid_timestamps, soc_kwh, SOC_MIN_KWH, buffer_kwh, buffer_end_kwh)
+    avail = buffer_mod.buffer_available_kwh(soc_kwh, SOC_MIN_KWH, buffer_kwh)
+    print(f"[BUFFERT] behov {buffer_kwh:.2f} kWh vid "
+          f"{buffer_mod.WINDOW_START_HOUR:02d}:00 -> {buffer_end_kwh:.2f} kWh vid "
+          f"{buffer_mod.WINDOW_END_HOUR:02d}:00, tillgangligt nu {avail:.2f} kWh "
+          f"(SOC {soc_pct:.1f}%), golv i fonstret "
+          f"{max(soc_floor):.2f} kWh ({(max(soc_floor)/NOMINAL_CAPACITY_KWH*100):.1f}%)")
+
     plan, status, obj_val, day_eft = optimize_v2(
         soc_now_kwh=soc_kwh,
         load_forecast_kw=load_f,
@@ -932,6 +974,7 @@ def main():
         ev_now=now,
         hour_used_kwh=hour_used_kwh,
         hour_threshold_kw=hour_threshold_kw,
+        soc_floor=soc_floor,
     )
     elapsed = time.time() - t0
 
@@ -998,6 +1041,17 @@ def main():
             "next_price_out": q0.get("price_out"),
             "solve_time_seconds": round(elapsed, 3),
             "optimal_p_dag": optimal_p_dag,
+            # Bufferten (Rogers spec 2026-12-27). `buffer_kwh` är behovet vid
+            # fonstrets ingang, `buffer_end_kwh` det som ar kvar vid 19:00.
+            # `buffer_available_kwh` ar vad som FYSISKT finns att skydda just
+            # nu - med ett tomt batteri ar den 0 och reserven kan inte
+            # existera, oavsett onskad storlek.
+            # `soc_floor_kw` ar det golv LP:n faktiskt fick, sa att
+            # styrningen och uppfoljningen kan se vad planeringen gick pa.
+            "buffer_kwh": round(buffer_kwh, 2),
+            "buffer_end_kwh": round(buffer_end_kwh, 2),
+            "buffer_available_kwh": round(avail, 2),
+            "soc_floor_kwh": round(max(soc_floor), 2) if soc_floor else None,
             "ev_charge_order_active": ev_order_active,
             "ev_charge_now": ev_charge_now,
             "ev_plan_quarters": ev_plan_quarters,

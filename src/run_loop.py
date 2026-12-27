@@ -21,6 +21,7 @@ import src.generate_plot as plot_module
 import src.generate_web as web_module
 import src.battery_control as bc
 import src.batterycontrol_view as view_module
+import src.buffer_tracker as buffer_tracker
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batterycontrol.log")
 
@@ -370,6 +371,52 @@ def main():
         price_in=plan_attrs.get("next_price_in", 0.0) or 0.0,
         price_out=plan_attrs.get("next_price_out", 0.0) or 0.0,
     )
+
+    # Buffertforbrukning (Rogers onskemal 2026-12-27): hur mycket peak-shavingen
+    # tog ur reserven utover det LP:n hade planerat for kvarten. Det som foljde
+    # planen raknas inte - det ar planerad drift, inte buffert.
+    try:
+        actual_battery_kw = _float_state(client, "sensor.solis_s6_eh1p_battery_power_net")
+        actual_battery_kw = (actual_battery_kw / 1000.0) if actual_battery_kw is not None else None
+        bu = buffer_tracker.update_buffer_used(
+            planned_discharge_kw=next_discharge_kw,
+            actual_battery_kw=actual_battery_kw,
+            now=now_local,
+            in_tariff_window=is_tariff_window,
+            soc_pct=current_soc,
+        )
+        client.post_state(
+            "sensor.batterycontrol_buffer_used",
+            round(bu.get("used_kwh", 0.0), 2),
+            {
+                "friendly_name": "Batteristyrning Buffert forbrukad",
+                "unit_of_measurement": "kWh",
+                "icon": "mdi:battery-minus-variant",
+                "state_class": "total_increasing",
+                # Dagens summa - nollstalls vid dygnsskifte.
+                "used_today_kwh": round(bu.get("used_kwh", 0.0), 2),
+                "date": bu.get("date"),
+                # Kvartens bidrag, for att se EN enskild handelse i historiken.
+                "quarter_kwh": bu.get("quarter_kwh", 0.0),
+                "last_excess_kw": bu.get("last_excess_kw", 0.0),
+                "max_quarter_kw": bu.get("max_quarter_kw", 0.0),
+                "quarters_counted": bu.get("quarters", 0),
+                "quarters_with_use": bu.get("quarters_with_use", 0),
+                # Reservens storlek enligt planeringen, sa att forbrukningen kan
+                # sattas i relation till vad som fanns att skydda.
+                "buffer_available_kwh": plan_attrs.get("buffer_available_kwh"),
+                "soc_floor_kwh": plan_attrs.get("soc_floor_kwh"),
+                "soc_now_pct": current_soc,
+                "planned_discharge_kw": next_discharge_kw,
+            },
+        )
+        if bu.get("quarter_kwh", 0.0) > 0.001:
+            log(f"[BUFFERT] peak-shaving tog {bu['quarter_kwh']:.2f} kWh ur reserven "
+                f"denna kvart ({bu.get('last_excess_kw', 0):.2f} kW over plan). "
+                f"Dagens summa {bu.get('used_kwh', 0.0):.2f} kWh.")
+    except Exception as exc:
+        # Uppfoljningen far aldrig stoppa styrningen.
+        log(f"Varning: kunde inte publicera batterycontrol_buffer_used: {exc}")
 
     client.close()
 
