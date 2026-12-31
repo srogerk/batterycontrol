@@ -1,5 +1,22 @@
 # TODO-NEXT — styrningsrisker i lägesväxlingen
 
+## ✅ AVKLARAT 2026-12-31: NameError i buffertgrenen stoppade all styrning (0.11.2)
+
+`now_local` användes i `main()` men definierades bara i `build_plan_attrs()`.
+Låg i en villkorad gren (`floor_demand < 0.005`) och slog därför bara till på
+**icke-tariffdagar**. Infört i 0.11.1, första träffen 31 dec (nyårsafton), där
+den stoppade varje kvartsoptimering från 00:00 till 08:06.
+
+Två `input_number` hette dessutom fel (`buffer_kwh` i stället för
+`batterycontrol_buffer_kwh`) ⇒ 404 ⇒ Rogers 5,0 lästes aldrig, default 4,0
+användes. Båda fixade i `a59b782`.
+
+**Kvarstående lärdom:** `py_compile` ser bara syntax. En gren som bara körs
+vissa veckodagar testas inte av att koden "kör i drift". AST-kontroll av
+`main()` finns beskriven i `/workspace/TOOLS.md` — kör den före varje release.
+
+---
+
 **Skrivet 2026-12-30 efter genomgång av `solis_modbus`-integrationens källkod.**
 Detta är inte detaljer i en tredjepartsintegration — det är risker i **vår** styrning.
 Ordningen nedan är prioriteringsordningen.
