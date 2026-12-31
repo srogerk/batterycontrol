@@ -951,9 +951,9 @@ def main():
     #     Reserven kostar bara på tariffdagar: ingen topp kan slås på
     #     helgen, så där är behovet 0 och varje kWh som hålls tillbaka är
     #     ren förlust (mätt: 24-27 dec 2026 gav ~25 kr/mån för noll nytta).
-    buffer_kwh = _read_float(client, "input_number.buffer_kwh",
+    buffer_kwh = _read_float(client, "input_number.batterycontrol_buffer_kwh",
                              buffer_mod.DEFAULT_BUFFER_KWH)
-    buffer_end_kwh = _read_float(client, "input_number.buffer_end_kwh",
+    buffer_end_kwh = _read_float(client, "input_number.batterycontrol_buffer_end_kwh",
                                  buffer_mod.DEFAULT_BUFFER_END_KWH)
     soc_floor = buffer_mod.soc_floor_series(
         valid_timestamps, soc_kwh, SOC_MIN_KWH, buffer_kwh, buffer_end_kwh)
@@ -964,7 +964,7 @@ def main():
                 floor_demand if floor_demand > 0 else 0.0)
     if floor_demand < 0.005:
         print(f"[BUFFERT] ingen buffert i fonstret - "
-              f"{'helgdag/utanfor tariffsasong' if not is_effekttariff_day(now_local) else 'inget behov'}"
+              f"{'helgdag/utanfor tariffsasong' if not is_effekttariff_day(now) else 'inget behov'}"
               f", golv = SOC_MIN ({SOC_MIN_KWH:.2f} kWh)")
     else:
         print(f"[BUFFERT] behov {floor_demand:.2f} kWh vid "
